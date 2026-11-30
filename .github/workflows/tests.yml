@@ -55,12 +55,23 @@ jobs:
               python -m pytest -o addopts="" -ra --junitxml="$report" \
                 tests/test_config_backup.py \
                 tests/test_domain_migration.py \
-                tests/test_system_uid_migration.py
+                tests/test_system_uid_migration.py \
+                tests/test_stop_event_956.py
               ;;
             upstream-backports)
               # Keep the targeted upstream adapters independently visible;
               # the complete unit suite above remains enabled.
               python -m pytest -ra --junitxml="$report" \
+                tests/test_comm_glitch_spell.py \
+                tests/test_non_responsive_tracker.py \
+                tests/test_set_battery_power_skip.py \
+                tests/test_flush_on_stop_956.py \
+                tests/test_aggregate_daily_energy.py \
+                tests/test_zendure_backports_1611.py \
+                tests/test_zendure_backport_ownership.py \
+                tests/test_relay_dwell.py \
+                tests/test_pd_zero_cross.py \
+                tests/test_phase_direction_transitions.py \
                 tests/test_daily_operation_manager.py \
                 tests/test_daily_operation_sensor.py \
                 tests/test_unload_robustness.py \
@@ -88,6 +99,7 @@ jobs:
               # dependency-free runner, but always run them here and in unit.
               # They simulate device I/O; no live installation is contacted.
               python -m pytest -v --junitxml="$report" \
+                tests/test_phase_direction_transitions.py \
                 tests/test_phase_runtime.py \
                 tests/test_predictive_reserve_runtime.py \
                 tests/test_tempo_daytime_solar.py \

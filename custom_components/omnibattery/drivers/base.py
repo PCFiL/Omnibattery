@@ -187,13 +187,17 @@ def has_connected_mppt_pv(coordinator) -> bool:
     ``has_mppt_pv`` remains a hardware capability. Marstek Venus A/D users can
     explicitly declare that their physical MPPT inputs are unused; coordinators
     and test doubles without that installation setting retain the historical
-    capability-based behaviour.
+    capability-based behaviour. Zendure's MPPT model has no optional DC-PV
+    installation setting: its coordinator carries ``dc_pv_connected=False``
+    because that setting belongs to Venus A/D, not because the Mix Pro has
+    no panels (#942).
     """
     capabilities = getattr(coordinator, "capabilities", None)
-    return bool(
-        getattr(capabilities, "has_mppt_pv", False)
-        and getattr(coordinator, "dc_pv_connected", True)
-    )
+    if not getattr(capabilities, "has_mppt_pv", False):
+        return False
+    if getattr(coordinator, "brand", None) == "zendure":
+        return True
+    return bool(getattr(coordinator, "dc_pv_connected", True))
 
 
 def has_solar_production_source(controller) -> bool:

@@ -1,5 +1,62 @@
 # Changelog
 
+## [1.6.11] - 2026-11-30
+
+### Selected upstream fixes with independent L1/L2/L3 control
+
+- **Communication reliability (#945/#946):** end a communication-only fault
+  when a write succeeds or native setpoints already match. Preserve a genuine
+  non-delivery fault, exclusion, retry cooldown and failure counts. The shared
+  guarded writer applies this to all three independent phase owners.
+  Upstream: [303130b](https://github.com/ffunes/Omnibattery/commit/303130b61445aa5994597969de69ce0e57cd92b1).
+- **Energy and Recorder (#956):** freeze accumulation and stop controller
+  tasks when Home Assistant stops, then flush daily totals, learned phase
+  history, hourly balance and the daily timeline. Attempt every store even
+  when another save fails. Remove the state class only from the recalculable
+  Consumption Profile Capture diagnostic; real daily energy counters retain
+  their statistics and entity IDs. Existing Capture statistics can be reviewed
+  in Developer Tools → Statistics; no database history is deleted automatically.
+  Upstream: [00bf46b](https://github.com/ffunes/Omnibattery/commit/00bf46b9c9238720bc36c0915259779dedaa5e73).
+- **Zendure MPPT (#942):** the Marstek-only `dc_pv_connected` flag no longer
+  hides MIX PRO PV. Keep one native solar entity and use native cell power,
+  without adding MPPT twice. Keep measured AC feedback independent of commanded
+  power. Upstream: [2f8b842](https://github.com/ffunes/Omnibattery/commit/2f8b8422ad28881eabccc55bad7b1b6449a18c8c).
+- **Zendure AC+ standby and LEDs:** allow full standby after 15 minutes of
+  explicit idle telemetry, with no calibration, off-grid output or active
+  MIX AC+ PV-IN. MPPT/Pro models remain excluded. Authorized power commands
+  wake the device. Refresh enabled LEDs in RAM, without waking a device just
+  put to sleep. Poll maintenance and HTTP retries recheck EV pause, manual,
+  backup, time-slot and shutdown ownership; incomplete/delayed telemetry
+  cannot authorize sleep.
+  Upstream: [f7c57ee](https://github.com/ffunes/Omnibattery/commit/f7c57ee75ac4612f5b723bc07b13c9f7241af6b9),
+  [d4fb27c](https://github.com/ffunes/Omnibattery/commit/d4fb27c7098e2496d02f98e336e617f149bc008b),
+  [afff41f](https://github.com/ffunes/Omnibattery/commit/afff41f5ee853d8040b49e38d966f2dceba0d09e).
+- **PD transitions (#911):** cap the global relay hold to the magnitude already
+  commanded, fixing the small-charge oscillation. The independent phase runtime
+  does not use that global helper: it now requires an acknowledged zero command,
+  its own inverter's settling interval and a fresh phase-meter sample before
+  recomputing a reversal. A lost command ACK is treated as potentially applied.
+  Manual/VE ownership invalidates an old stop acknowledgement; safety stops
+  remain immediate. Each phase keeps its own state, Kp/Kd and power limits.
+  A settling delay and an ACK are not a measurement of physical AC power.
+  Upstream: [5f20867](https://github.com/ffunes/Omnibattery/commit/5f208670a62e7b7c308b2501550691c1755cd10d).
+
+Tempo, dated AROME forecasts, weekly charging, SOC recovery and the 1.6.10
+morning-reserve logic retain their independent priorities. The configuration
+schema, dependency list, integration domain and HACS directory layout are
+unchanged; the manifest version is 1.6.11. Battery I/O is simulated in tests.
+
+Validation before publication: **185/185 new cases pass** (184 unit cases and
+one real Home Assistant event-bus case), **518/518** nightly charging,
+**151/151** phase transitions, **20/20** HA flows, **4/4** historical safety
+checks and **45/45** standalone reserve-hold checks. These selections overlap.
+The complete unit suite has **3,847 passes, 126 failures, 4 errors and 28 skips**;
+every remaining failure/error also occurs on `878cc84`. No existing test was
+removed. Correcting the old writer fixture resolves 32 baseline failures;
+the two Tempo reversal assertions now verify the new stop/settle/resume contract.
+The upstream-backports CI selection retains two pre-existing planner-error
+handover failures. See the [validation report](site-docs/backport-1.6.11-validation.md).
+
 ## [1.6.10] - 2026-11-28
 
 ### Keep each phase's approved reserve for the coming morning

@@ -171,6 +171,13 @@ async def test_red_day_solar_persists_after_full_night_and_0600_release(
     # the local demand, rather than preserve a daytime grid-charge command.
     ctl.net_load = {"L1": 200, "L2": 300, "L3": 4}
     await cycle(ctl, runtime, freezer)
+    # 1.6.11: a normal reversal stops first, then recalculates from a fresh
+    # phase sample after the inverter's settling interval. Red HP must neither
+    # retain the old charge nor block the eventual local discharge.
+    assert ctl.power == dict.fromkeys(PHASES, 0)
+    await cycle(ctl, runtime, freezer, 1)
+    assert ctl.power == dict.fromkeys(PHASES, 0)
+    await cycle(ctl, runtime, freezer)
     assert ctl.power == {"L1": -200, "L2": -300, "L3": 0}
     await cycle(ctl, runtime, freezer)
     assert abs(float(ctl.samples["sensor.grid"].state)) <= 50

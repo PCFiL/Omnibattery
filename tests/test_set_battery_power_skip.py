@@ -101,6 +101,7 @@ def _ok(net, *, confirmed=True, battery_power_w=None):
 
 def _controller():
     ctrl = SimpleNamespace(
+        ev_charging_pause_enabled=False,
         _is_backup_function_active=lambda c: False,
         _is_manual_slot_owned=lambda c: False,
         get_charge_blockers=lambda c: {},
@@ -115,6 +116,7 @@ def _controller():
             record_non_delivery=lambda *a, **k: False,
             clear=lambda c, **k: None,
             set_wake_attempted=lambda *a, **k: None,
+            record_write_ok=lambda c: None,
         ),
         _idle_runaway_handled={},
         _weekly_charge_mgr=SimpleNamespace(is_battery_full=lambda c: False),

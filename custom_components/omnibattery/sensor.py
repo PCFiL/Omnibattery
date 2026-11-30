@@ -201,16 +201,21 @@ async def async_setup_entry(
             for pack_index in range(1, pack_count + 1):
                 for spec in pack_specs:
                     entities.append(ZendurePackSensor(coordinator, pack_index, spec))
-        # DC-coupled PV total + solar-corrected battery power exist only on
-        # units that expose independent DC-coupled PV telemetry. Venus D/A
-        # exposes individual MPPT inputs. Verified Anker E5000 entities expose
-        # their aggregate ``solar_power`` through the driver definitions; Max/XE
-        # do not create that per-battery entity.
+        # Derive a PV total only when the driver has not already supplied it.
+        # Zendure MIX PRO exposes both solar_power and individual MPPT inputs;
+        # registering a calculated total too would duplicate its unique ID.
         if has_connected_mppt_pv(coordinator):
+            driver_sensor_keys = {
+                definition["key"] for definition in coordinator.sensor_definitions
+            }
             for definition in SOLAR_POWER_SENSOR_DEFINITIONS:
-                entities.append(MarstekVenusSolarPowerSensor(coordinator, definition))
-            for definition in BATTERY_CELL_POWER_SENSOR_DEFINITIONS:
-                entities.append(MarstekVenusBatteryCellPowerSensor(coordinator, definition))
+                if definition["key"] not in driver_sensor_keys:
+                    entities.append(MarstekVenusSolarPowerSensor(coordinator, definition))
+            # Only Venus D/A needs AC-side battery_power corrected with MPPT.
+            # Zendure already reports cell power; adding PV would count it twice.
+            if getattr(coordinator, "brand", "marstek") == "marstek":
+                for definition in BATTERY_CELL_POWER_SENSOR_DEFINITIONS:
+                    entities.append(MarstekVenusBatteryCellPowerSensor(coordinator, definition))
 
     # Add discharge window diagnostic sensor (always, even without slots)
     entities.append(DischargeWindowSensor(hass, entry))
@@ -2551,13 +2556,14 @@ class ConsumptionProfileCaptureSensor(SensorEntity):
     """Live raw energy captured for the current profile day.
 
     The value is a daily accumulated total and resets at the next local day.
+    No state class: a Recorder backfill can rewrite today's intervals, so the
+    value is not strictly increasing (#956), and it is only a diagnostic.
     """
 
     _attr_has_entity_name = True
     _attr_translation_key = "consumption_profile_capture"
     _attr_unique_id = f"{SYSTEM_UNIQUE_ID_PREFIX}consumption_profile_capture"
     _attr_device_class = SensorDeviceClass.ENERGY
-    _attr_state_class = SensorStateClass.TOTAL_INCREASING
     _attr_native_unit_of_measurement = "kWh"
     _attr_suggested_display_precision = 3
     _attr_icon = "mdi:chart-timeline-variant-shimmer"

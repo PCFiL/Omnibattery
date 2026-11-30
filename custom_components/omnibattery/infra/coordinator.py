@@ -521,6 +521,7 @@ class MarstekVenusDataUpdateCoordinator(DataUpdateCoordinator):
                 self.host,
                 port=self.port,
                 model=zendure_model,
+                maintenance_allowed=self._automatic_maintenance_allowed,
             )
         elif self.brand == "esphome":
             # Marstek behind a LilyGo RS485 bridge: telemetry/control go through
@@ -825,6 +826,30 @@ class MarstekVenusDataUpdateCoordinator(DataUpdateCoordinator):
     @property
     def _all_definitions(self):
         return self.driver.all_definitions
+
+    def _automatic_maintenance_allowed(self) -> bool:
+        """Keep polling-triggered Zendure writes under command ownership.
+
+        The driver rechecks this immediately before sleep/LED maintenance,
+        including HTTP retries. During setup there is no controller yet, so
+        automatic maintenance stays disabled until ownership is established.
+        """
+        controller = getattr(self, "_ev_charging_pause_controller", None)
+        if (
+            controller is None
+            or self._is_shutting_down
+            or getattr(controller, "_unloading", False)
+            or controller.manual_mode_enabled
+            or controller.ev_charging_pause_enabled
+            or self.rs485_user_disabled
+        ):
+            return False
+        return not (
+            controller._is_battery_manual_owned(self)
+            or controller._is_backup_function_active(self)
+            or controller._is_manual_slot_owned(self)
+            or controller._is_manual_slot_requested(self)
+        )
 
     @property
     def needs_software_manual_control(self) -> bool:

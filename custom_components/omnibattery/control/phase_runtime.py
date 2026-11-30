@@ -29,6 +29,14 @@ class _GridChargeAttempt:
     accepted: bool
 
 
+@dataclass
+class _DirectionTransition:
+    """Accepted idle command and the meter horizon for one phase's reversal."""
+
+    accepted_at: float | None = None
+    meter_after: datetime | None = None
+
+
 def configured_channels(entry, coordinators):
     """Resolve user-configured battery names and HA power sensors strictly."""
     raw = entry.data.get(KEY, [])
@@ -104,6 +112,7 @@ class PhaseRuntime:
         self._grid_charge_feedback_w: dict[str, float] = {}
         self._grid_charge_pending_w: dict[str, float] = {}
         self._grid_charge_observed_raise: dict[str, tuple[float, datetime]] = {}
+        self._direction_transitions: dict[str, _DirectionTransition] = {}
 
     def _refresh_grid_charge_feedback(self, wall_now):
         """Reserve attempted watts until AC and both meters have caught up.
@@ -276,6 +285,14 @@ class PhaseRuntime:
         self._last_stop_attempt.pop(phase, None)
         self._last_stop_ack.pop(phase, None)
 
+    def _invalidate_direction_stop(self, phase):
+        """An intervening owner may have changed power since our idle ACK."""
+        transition = self._direction_transitions.get(phase)
+        if transition is not None:
+            transition.accepted_at = None
+            transition.meter_after = None
+            self._invalidate_stop_ack(phase)
+
     async def _force_zero(self, channel, battery, *, now):
         """Demand 0W/0W at the existing guarded, serialized write boundary.
 
@@ -309,6 +326,18 @@ class PhaseRuntime:
             self._initialized.add(phase)
             self._stop_confirmed.add(phase)
             self._last_stop_ack[phase] = now
+            transition = self._direction_transitions.get(phase)
+            if transition is not None and transition.accepted_at is None:
+                from homeassistant.util import dt as dt_util
+                transition.accepted_at = now
+                transition.meter_after = dt_util.utcnow() + timedelta(
+                    seconds=self._direction_settle_s(battery)
+                )
+                # The idle handoff changes the PD baseline. An old derivative
+                # must not kick the opposite command when this phase resumes.
+                prior = self.manager.planner.states[channel.battery_key]
+                prior.previous_error = None
+                prior.pending_error = None
         else:
             self._stop_confirmed.discard(phase)
             _LOGGER.error(
@@ -316,6 +345,51 @@ class PhaseRuntime:
                 "battery may still be operating, check it immediately", phase
             )
         return ok
+
+    @staticmethod
+    def _direction_settle_s(battery):
+        """Use this inverter's latency; another phase must not pace it."""
+        from ..const import PD_ZERO_CROSS_MIN_HOLD_S
+        capabilities = getattr(battery, "capabilities", None)
+        latency = getattr(capabilities, "actuator_latency_s", 0.0)
+        try:
+            latency = float(latency)
+        except (TypeError, ValueError):
+            latency = 0.0
+        if not isfinite(latency):
+            latency = 0.0
+        return max(PD_ZERO_CROSS_MIN_HOLD_S, 2.0 * latency)
+
+    async def _wait_direction_transition(self, channel, battery, selected, *, now):
+        """Keep an accepted idle handoff through a fresh post-settle sample.
+
+        This confirms a command and waits for the actuator/meter to settle;
+        it never claims that a write ACK measured physical AC power at zero.
+        The next cycle recomputes the request, so a transient reversal is not
+        replayed after the wait. Protective reductions run before this gate.
+        """
+        phase = channel.phase
+        transition = self._direction_transitions.get(phase)
+        if transition is None:
+            return False
+        if transition.accepted_at is None:
+            ok = await self._force_zero(channel, battery, now=now)
+            self.safety_status[phase] = (
+                "direction_change_stop_command_accepted" if ok
+                else "direction_change_stop_unconfirmed"
+            )
+            return True
+        if now - transition.accepted_at < self._direction_settle_s(battery):
+            self.safety_status[phase] = "direction_change_settling"
+            return True
+        state = self.controller.hass.states.get(selected.entity_id)
+        stamp = (getattr(state, "last_reported", None)
+                 or getattr(state, "last_updated", None))
+        if stamp is None or stamp < transition.meter_after:
+            self.safety_status[phase] = "direction_change_waiting_fresh_meter"
+            return True
+        self._direction_transitions.pop(phase, None)
+        return False
 
     def _hold_safety_override(self, channel, battery, phase_grid_w):
         """Economic SOC retention must not prevent protective discharge.
@@ -426,6 +500,8 @@ class PhaseRuntime:
                 self._predictive_soc_hold = PredictiveSocHold(ctl, self.channels)
             await self._predictive_soc_hold.async_refresh(wall_now)
         if not self.active_batteries or ctl.manual_mode_enabled or ctl.ev_charging_pause_enabled:
+            for phase in self._direction_transitions:
+                self._invalidate_direction_stop(phase)
             return
         # Lazy restoration keeps this optional feature inert when disabled.
         # It does not depend on the dashboard being open or the sensor enabled.
@@ -454,6 +530,7 @@ class PhaseRuntime:
                 or battery.rs485_user_disabled
                 or ctl._is_manual_slot_owned(battery)
             ):
+                self._invalidate_direction_stop(phase)
                 self.safety_status[phase] = "battery_unavailable_or_other_owner"
                 continue
 
@@ -560,6 +637,12 @@ class PhaseRuntime:
                     else "power_limit_command_accepted" if ok
                     else "power_limit_command_unconfirmed"
                 )
+                continue
+
+            # A normal PD reversal may be waiting for an accepted stop and a
+            # fresh post-settle phase sample. Forced charging must respect that
+            # handoff too; manual/EV ownership and safety stops precede it.
+            if await self._wait_direction_transition(channel, battery, selected, now=now):
                 continue
 
             # Phase PD is the EXCLUSIVE power writer for these batteries.
@@ -775,6 +858,17 @@ class PhaseRuntime:
                 self.safety_status[phase] = (
                     "predictive_reserve_held_until_06" if holding_reserve else "normal_no_change"
                 )
+                continue
+            attempt = self._grid_charge_attempts.get(phase)
+            possible_commands = [prior.last_command_w]
+            if attempt is not None and not attempt.accepted:
+                # A lost ACK does not prove the nonzero request was ignored.
+                possible_commands.append(attempt.requested_w)
+            if any(command != 0 and command * proposed <= 0
+                   for command in possible_commands):
+                self._direction_transitions[phase] = _DirectionTransition()
+                self._invalidate_stop_ack(phase)
+                await self._wait_direction_transition(channel, battery, selected, now=now)
                 continue
             if proposed != 0:
                 self._invalidate_stop_ack(phase)

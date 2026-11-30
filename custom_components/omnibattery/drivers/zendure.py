@@ -39,6 +39,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any, Optional
 
@@ -173,6 +175,16 @@ _KEY_TO_PROP: dict[str, str] = {v: k for k, v in _PROP_TO_KEY.items()}
 
 _AC_MODE_CHARGE = 1
 _AC_MODE_DISCHARGE = 2
+
+# Upstream #633: only AC-only units have been exercised in full standby.
+# Both limits are cleared; the next nonzero apply_setpoint wakes with smartMode=1.
+_DEEP_STANDBY_AFTER_S = 15 * 60
+_DEEP_STANDBY_PAYLOAD = {"smartMode": 0, "outputLimit": 0, "inputLimit": 0}
+_PV_IN_AC_MODELS = frozenset({
+    ZENDURE_MODEL_3000MIX_AC_PLUS, ZENDURE_MODEL_4000MIX_AC_PLUS,
+})
+# Firmware may extinguish the LEDs while still reporting lampSwitch=1.
+_LAMP_REFRESH_S = 20 * 60
 
 # socSet / minSoc are deci-percent on the device (1000 = 100.0%), unlike the
 # whole-percent entity definitions and the rest of the integration. Converted on
@@ -373,6 +385,7 @@ class ZendureLocalDriver(BatteryDriver):
         max_charge_power_w: int | None = None,
         max_discharge_power_w: int | None = None,
         session: Optional[aiohttp.ClientSession] = None,
+        maintenance_allowed: Callable[[], bool] | None = None,
     ) -> None:
         """Build the driver.
 
@@ -387,6 +400,16 @@ class ZendureLocalDriver(BatteryDriver):
         self._session: Optional[aiohttp.ClientSession] = session
         self._connected = False
         self._shutting_down = False
+        # Polling remains read-only unless the coordinator explicitly grants
+        # automatic ownership. Re-evaluate before each write and HTTP retry.
+        self._maintenance_allowed = maintenance_allowed
+        self._idle_since: float | None = None
+        self._lamp_refreshed_at: float | None = None
+        self._deep_standby_requested = False
+        self._last_setpoint_net: int | None = None
+        self._last_control_write_at: float | None = None
+        self._last_control_smart_mode: int | None = None
+        self._write_generation = 0
         self._sn: Optional[str] = None  # populated from first GET response
         self._product: Optional[str] = None  # device model from the report root
         self._model = model
@@ -551,8 +574,10 @@ class ZendureLocalDriver(BatteryDriver):
         and control loop see the same signed convention as Marstek
         (+charge / −discharge).
         """
+        generation = self._write_generation
         data = await self._get_report()
         if data is None:
+            self._idle_since = None
             return {}
 
         if self._sn is None:
@@ -562,6 +587,9 @@ class ZendureLocalDriver(BatteryDriver):
         self._update_model_from_product(self._product)
 
         snapshot = self._snapshot_from_report(data)
+
+        if generation == self._write_generation:
+            await self._maintain_idle_and_lamp(data.get("properties", {}))
 
         if keys is not None:
             # max_charge_power is a control attribute (it drives PD allocation),
@@ -575,6 +603,94 @@ class ZendureLocalDriver(BatteryDriver):
             }
 
         return snapshot
+
+    def _maintenance_permitted(self) -> bool:
+        """Never let a telemetry poll bypass manual/VE/backup ownership."""
+        if self._shutting_down or self._maintenance_allowed is None:
+            return False
+        try:
+            return bool(self._maintenance_allowed())
+        except Exception:
+            # A detached or unloading controller cannot grant ownership.
+            return False
+
+    async def _maintain_idle_and_lamp(self, props: dict) -> None:
+        """Apply the upstream idle/LED features under the fork's ownership rules.
+
+        Missing state never proves idle. In particular, Mix AC+ PV-IN must be
+        explicitly off, and a nonzero command still awaiting its report cannot
+        be undone by the device's delayed 0 W echo.
+        """
+        now = time.monotonic()
+        waiting_for_echo = (
+            self._last_control_write_at is not None
+            and now - self._last_control_write_at < self._capabilities.actuator_latency_s
+        )
+        if (
+            not self._maintenance_permitted()
+            # Do not undo a fresh flash/config write using its old smartMode=1
+            # echo. Frequent smartMode=1 PD setpoints must not starve LED refresh.
+            or (waiting_for_echo and self._last_control_smart_mode != 1)
+        ):
+            self._idle_since = None
+            self._lamp_refreshed_at = None
+            return
+
+        held_idle = (
+            self._model in _AC_COUPLED_MODELS
+            and not waiting_for_echo
+            and (
+                self._model not in _PV_IN_AC_MODELS
+                or (type(props.get("pvacSwitch")) is int and props["pvacSwitch"] == 0)
+            )
+            and self._last_setpoint_net in (None, 0)
+            and props.get("acMode") == _AC_MODE_DISCHARGE
+            and type(props.get("smartMode")) is int and props["smartMode"] == 1
+            and all(
+                type(props.get(key)) in (int, float) and props[key] == 0
+                for key in (
+                    "outputLimit", "packInputPower", "outputPackPower",
+                    "solarInputPower", "socStatus",
+                )
+            )
+            and props.get("gridOffMode") == 2
+        )
+        if not held_idle:
+            self._idle_since = None
+        elif not self._deep_standby_requested:
+            if self._idle_since is None:
+                self._idle_since = now
+            elif now - self._idle_since >= _DEEP_STANDBY_AFTER_S:
+                self._idle_since = None
+                if await self._post_write(dict(_DEEP_STANDBY_PAYLOAD), maintenance=True):
+                    self._deep_standby_requested = True
+                    _LOGGER.info("Zendure %s: idle 15 min, full standby", self._base_url)
+                # A timeout can occur after the device accepted the write. Wait
+                # for a new settled report even on failure; an LED write based
+                # on this report must not immediately reverse the attempted sleep.
+                self._last_control_write_at = time.monotonic()
+                self._last_control_smart_mode = 0
+                self._lamp_refreshed_at = None
+                return
+
+        # The report used above predates the sleep write. Never immediately
+        # re-wake the inverter with an LED refresh from that stale report.
+        if (
+            self._deep_standby_requested
+            or props.get("lampSwitch") != 1
+            or props.get("smartMode") != 1
+            or props.get("gridOffMode") != 2
+            or props.get("socStatus") == 1
+            or not self._maintenance_permitted()
+        ):
+            self._lamp_refreshed_at = None
+            return
+        if self._lamp_refreshed_at is None:
+            self._lamp_refreshed_at = now
+        elif now - self._lamp_refreshed_at >= _LAMP_REFRESH_S:
+            # Throttle failures too; a cosmetic retry must not flood control I/O.
+            self._lamp_refreshed_at = now
+            await self._post_write({"lampSwitch": 1, "smartMode": 1}, maintenance=True)
 
     def _snapshot_from_report(self, data: dict) -> TelemetrySnapshot:
         """Map a /properties/report payload to a logical-key snapshot.
@@ -759,6 +875,7 @@ class ZendureLocalDriver(BatteryDriver):
         reboots — smartMode is sticky, so they can't rely on omitting it (the
         power loop leaves the device in smartMode=1).
         """
+        self._last_setpoint_net = net_power_w
         if net_power_w > 0:
             power = min(net_power_w, self._capabilities.max_charge_power_w)
             payload: dict[str, Any] = {"acMode": _AC_MODE_CHARGE, "inputLimit": power, "smartMode": 1}
@@ -950,8 +1067,19 @@ class ZendureLocalDriver(BatteryDriver):
                 return None
         return None
 
-    async def _post_write(self, properties: dict) -> bool:
+    async def _post_write(self, properties: dict, *, maintenance: bool = False) -> bool:
         """POST /properties/write with the given property dict."""
+        if not maintenance:
+            self._write_generation += 1
+            self._idle_since = None
+            self._deep_standby_requested = False
+            self._last_control_write_at = time.monotonic()
+            self._last_control_smart_mode = properties.get("smartMode")
+            if self._last_control_smart_mode != 1 or "lampSwitch" in properties:
+                # A following PD write can restore smartMode=1 before the poll
+                # catches up. Reset here so it cannot re-light a user-disabled
+                # lamp using the stale pre-configuration report.
+                self._lamp_refreshed_at = None
         if not self._sn:
             _LOGGER.warning(
                 "Zendure POST /properties/write: device SN unknown — call connect() first"
@@ -965,6 +1093,8 @@ class ZendureLocalDriver(BatteryDriver):
             retry = attempt == 0
             if not retry:
                 await asyncio.sleep(_RETRY_DELAY_S)
+            if maintenance and not self._maintenance_permitted():
+                return False
             try:
                 session = self._ensure_session()
                 async with session.post(url, json=body, timeout=_HTTP_TIMEOUT) as resp:

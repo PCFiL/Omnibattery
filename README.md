@@ -11,10 +11,10 @@
 - Hoymiles MS-A2 and HiBattery MQTT models
 
 > [!NOTE]
-> **PCFiL fork (v1.6.10):** This repository includes additional three-phase
+> **PCFiL fork (v1.6.11):** This repository includes additional three-phase
 > predictive charging, EDF Tempo, AROME forecasting and safety improvements
 > beyond the [original ffunes/Omnibattery project](https://github.com/ffunes/Omnibattery).
-> See [fork-specific behaviour](#pcfil-fork-three-phase-predictive-charging-v1610)
+> See [fork-specific behaviour](#pcfil-fork-three-phase-predictive-charging-v1611)
 > and the [changelog](CHANGELOG.md). Features documented on the original
 > project's website may differ from this fork.
 
@@ -61,7 +61,7 @@ Full documentation (configuration, features, entities, troubleshooting) is avail
 
 **[Upstream Omnibattery documentation](https://ffunes.github.io/Omnibattery/)** (general features).
 
-For this fork's additional features, see the [three-phase charging guide below](#pcfil-fork-three-phase-predictive-charging-v1610), [Tempo preview and phase recovery](docs/tempo-preview.md), [EDF Tempo](site-docs/features/edf-tempo.md), [AROME solar forecasts](site-docs/features/arome-solar-forecast.md), and [CHANGELOG.md](CHANGELOG.md).
+For this fork's additional features, see the [three-phase charging guide below](#pcfil-fork-three-phase-predictive-charging-v1611), [Tempo preview and phase recovery](docs/tempo-preview.md), [EDF Tempo](site-docs/features/edf-tempo.md), [AROME solar forecasts](site-docs/features/arome-solar-forecast.md), and [CHANGELOG.md](CHANGELOG.md).
 
 ## Requirements
 
@@ -138,7 +138,7 @@ If the old config entries were deleted from *Settings → Devices & Services* be
 
 After migration, system entities keep their old `marstek_venus_system_*` IDs. If you want to rename them, go to **Settings → Devices & Services → Omnibattery → ⋯ → Recreate entity IDs**. This renames them in-place with history preserved, but any automations, templates, or Energy dashboard entries that reference the old IDs must be updated manually.
 
-## PCFiL fork: three-phase predictive charging (v1.6.10)
+## PCFiL fork: three-phase predictive charging (v1.6.11)
 
 The PCFiL fork keeps the original battery integrations and PD regulation while
 adding EDF Tempo-aware, per-phase **Time Slot** charging. The scenario is three
@@ -188,7 +188,7 @@ For the EDF Tempo setup, authorized grid-charging hours are **22:00–06:00
 Europe/Paris**, including the period across midnight. Charging is evaluated
 at the beginning of the permitted slot and blocked outside that window.
 
-| Situation | Behaviour in v1.6.10 |
+| Situation | Behaviour in v1.6.11 |
 | --- | --- |
 | Entering a configured HC window | Immediate evaluation with current SOC and forecasts |
 | Predictive grid charging **active** | Full re-evaluation after **30 minutes** |
@@ -292,6 +292,24 @@ No kWh value displayed in the preview is a direct battery power command.
 - **v1.6.10:** Morning phase reserves survive heavy heating loads and sunny
   replans, use the current night's deadline after midnight, and can be
   restored within an authorized Time Slot if subsequently consumed.
+
+- **v1.6.11:** Selected upstream communication, Recorder and Zendure fixes;
+  capped relay cooldown and independent, acknowledged direction-change
+  handoffs on all three phases. Tempo, AROME, morning reserves and EV/manual
+  ownership keep their existing control rules.
+
+Zendure AC+ deep standby requires 15 minutes of confirmed idle telemetry,
+no off-grid output, no calibration, and (on MIX AC+) an explicitly disabled
+PV-IN port. MPPT/Pro models are excluded. The next authorized power command
+wakes the device. Automatic sleep and LED refresh obey EV pause and manual,
+backup and scheduled ownership. A delayed or incomplete report cannot grant
+permission to sleep. MIX PRO solar and cell measurements are counted once.
+
+The diagnostic **Consumption Profile Capture** no longer publishes long-term
+energy statistics because Recorder backfill can correct its value downwards.
+The real daily energy counters retain their statistics. Home Assistant may
+flag old Capture statistics after this upgrade; review them under
+**Developer Tools → Statistics**. This update does not delete history.
 
 Tests and CI jobs are included in the repository, including
 `scripts/test_tempo_preview_isolated.py`,

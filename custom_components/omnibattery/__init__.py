@@ -20,6 +20,7 @@ from homeassistant.const import (
     CONF_PORT,
     CONF_USERNAME,
     CONF_PASSWORD,
+    EVENT_HOMEASSISTANT_STOP,
 )
 from homeassistant.core import CoreState, HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import (
@@ -1412,6 +1413,7 @@ class ChargeDischargeController:
         # ConsumptionTracker owns its own Stores (consumption history, accumulators,
         # solar T_start). Set from async_setup_entry after the controller exists.
         self._consumption_tracker = None
+        self._accumulation_frozen = False
         self._daily_operation_timeline = None
         self.daily_operation_timeline = None
         self._daily_operation_last_runtime_at: datetime | None = None
@@ -1836,6 +1838,15 @@ class ChargeDischargeController:
                 cell_power = -ac_power - offgrid_power + (
                     direct_pv_w if has_mppt else 0.0
                 )
+            elif has_mppt and getattr(coordinator, "brand", None) == "zendure":
+                # MIX PRO reports cell power separately from its AC port.
+                # It already includes direct PV: neither the AC command nor
+                # adding MPPT again describes the cells' actual direction.
+                native_cell = self._daily_operation_float(
+                    data.get("battery_power"), math.nan
+                )
+                if math.isfinite(native_cell):
+                    cell_power = native_cell
 
             measured = True
             total_power += cell_power
@@ -8378,6 +8389,9 @@ class ChargeDischargeController:
                         direction="charge",
                     )
             if skip_write:
+                # The battery already sits at the commanded set-points: the link
+                # works, so a spell opened by a write glitch ends here (#945).
+                self._non_responsive.record_write_ok(coordinator)
                 # Polled set-points match the commanded values exactly — this is
                 # the deferred settled verification a tolerance-only ACK left
                 # pending (see the readback branch below).
@@ -8428,6 +8442,10 @@ class ChargeDischargeController:
                         coordinator.name, attempt + 1, last_fail_reason
                     )
                 continue
+
+            # The write went through: a spell that only comms failures opened
+            # ends here, whatever power was commanded (#945).
+            self._non_responsive.record_write_ok(coordinator)
 
             # Write-only cycle: no readback this cycle, so no ACK check or
             # non-delivery detection. The write itself succeeded.
@@ -9814,7 +9832,8 @@ class ChargeDischargeController:
         """RELAY ANTI-CHATTER (shut-off dwell).
 
         When the controller decides to send the battery back to idle, keep it
-        engaged at minimum power for at least ``_relay_cooldown_s`` seconds first, so
+        engaged at minimum power (never above the power already flowing) for at
+        least ``_relay_cooldown_s`` seconds first, so
         the relay doesn't click off the moment demand falls and back on when it
         returns. The dwell is timed from the instant idle was FIRST requested
         (``_relay_shutoff_since``), not from when the battery engaged, so it always
@@ -9870,15 +9889,30 @@ class ChargeDischargeController:
             self._relay_shutoff_since = None
             return new_power
 
-        if self.previous_power > 0:
-            held_power = self.min_charge_power or RELAY_COOLDOWN_HOLD_POWER
-        else:
-            held_power = -(self.min_discharge_power or RELAY_COOLDOWN_HOLD_POWER)
+        # Select the minimum power required to hold the current direction.
+        requested_hold_w = (
+            self.min_charge_power
+            if self.previous_power > 0
+            else self.min_discharge_power
+        ) or RELAY_COOLDOWN_HOLD_POWER
+
+        # Never hold above the power already flowing.
+        capped_hold_w = min(requested_hold_w, abs(self.previous_power))
+
+        # Preserve the direction of the previous power flow.
+        held_power = capped_hold_w if self.previous_power > 0 else -capped_hold_w
+
         _LOGGER.debug(
-            "Relay cooldown: holding %s engaged at %.0fW (%.0fs/%.0fs elapsed)",
+            "Relay cooldown: holding %s engaged at %.0fW "
+            "(previous=%.0fW, requested=%.0fW, elapsed=%.0f/%.0fs)",
             "charge" if held_power > 0 else "discharge",
-            abs(held_power), held_s, self._relay_cooldown_s,
+            abs(held_power),
+            self.previous_power,
+            requested_hold_w,
+            held_s,
+            self._relay_cooldown_s,
         )
+
         return held_power
 
     def _apply_zero_cross_hold(self, new_power, error, stale_recalc=False):
@@ -10509,14 +10543,46 @@ class ChargeDischargeController:
             <= self._max_sensor_stale_s
         )
 
+    async def async_on_homeassistant_stop(self) -> None:
+        """Freeze runtime work and persist the final energy totals (#956).
+
+        Home Assistant does not unload entries when it stops. Cancel this
+        entry's background work before saving, otherwise the next start can
+        restore totals from the last throttled save or miss a phase sample.
+        Keep each store independent so one failure cannot skip the others.
+        """
+        self._accumulation_frozen = True
+        self._unloading = True
+        try:
+            await self.async_stop_background_tasks()
+        except Exception:  # noqa: BLE001 - final stores must still be attempted
+            _LOGGER.exception("Error stopping controller tasks on Home Assistant stop")
+
+        steps = (
+            ("consumption tracker", "_consumption_tracker", "async_save_all"),
+            ("phase demand profile", "_phase_demand_profile", "async_save"),
+            ("hourly balance", "_hourly_balance_mgr", "async_unload"),
+            ("daily operation timeline", "_daily_operation_timeline", "async_shutdown"),
+        )
+        for label, manager_name, method_name in steps:
+            manager = getattr(self, manager_name, None)
+            save = getattr(manager, method_name, None)
+            if callable(save):
+                try:
+                    await save()
+                except Exception:  # noqa: BLE001 - preserve remaining stores
+                    _LOGGER.exception("Error saving %s on Home Assistant stop", label)
+
     async def _run_control_cycle(self, now=None):
         """Update the charge/discharge power of the batteries."""
         if DEBUG_CONTROL_LOOP_DETAIL:
             _LOGGER.debug("ChargeDischargeController: async_update_charge_discharge started.")
 
         # === SHUTDOWN CHECK (absolute priority) ===
-        # Skip all operations if any coordinator is shutting down (integration unloading)
-        if any(c._is_shutting_down for c in self.coordinators):
+        # Skip all operations while the integration or Home Assistant is stopping.
+        if getattr(self, "_unloading", False) or any(
+            c._is_shutting_down for c in self.coordinators
+        ):
             return
         ChargeDischargeController._sync_calibration_ownership(self)
         self._phase_power_limiter.begin_cycle()
@@ -10563,7 +10629,9 @@ class ChargeDischargeController:
 
         # === HOUSEHOLD CONSUMPTION ACCUMULATION ===
         # Run before manual mode check so samples are never lost
-        if self._consumption_tracker is not None:
+        if self._consumption_tracker is not None and not getattr(
+            self, "_accumulation_frozen", False
+        ):
             self._consumption_tracker.handle_accumulator_daily_reset()
             await self._consumption_tracker.accumulate_household_consumption()
             # Exact full-day totals from the real power sensors (panel "Energía hoy")
@@ -13061,6 +13129,14 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, opened: li
     controller._predictive_balance_fingerprint = controller.predictive_balance_fingerprint()
 
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+
+    # HA stop does not unload config entries: flush the current day's totals.
+    async def _on_homeassistant_stop(_event):
+        await controller.async_on_homeassistant_stop()
+
+    entry.async_on_unload(_call_once(
+        hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, _on_homeassistant_stop)
+    ))
 
     # Schedule daily consumption capture at 23:55 local time every day
     # This captures the day's battery discharge energy before the sensor resets at midnight local
