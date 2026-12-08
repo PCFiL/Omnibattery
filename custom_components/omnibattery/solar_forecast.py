@@ -30,7 +30,8 @@ _LOGGER = logging.getLogger(__name__)
 
 ForecastSource = Literal["remaining", "today"]
 _FORECAST_EPSILON_KWH = 1e-9
-ENERGY_FORECAST_REFRESH_S = 1800.0
+# Refresh HA's local Energy forecast cache; this makes no provider API call.
+ENERGY_FORECAST_REFRESH_S = 300.0
 
 
 @dataclass(frozen=True)

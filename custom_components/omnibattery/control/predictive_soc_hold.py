@@ -189,11 +189,14 @@ class PredictiveSocHold:
         that energy, holding discharge alone cannot restore the morning SOC.
         This read-only request uses the stored target and charge hysteresis;
         it never turns a preview or a new forecast into charge authorization.
+        A failed predictive step suspends top-ups until a successful dispatch;
+        the stored discharge floor is retained independently in the meantime.
         """
         ctl = self.controller
         if (
             not getattr(ctl, "predictive_charging_enabled", False)
             or getattr(ctl, "predictive_charging_overridden", False)
+            or getattr(ctl, "_predictive_dispatch_errors", 0) > 0
             or getattr(ctl, "manual_mode_enabled", False)
             or getattr(ctl, "ev_charging_pause_enabled", False)
             or getattr(ctl, "predictive_charging_mode", None) != "time_slot"

@@ -62,6 +62,20 @@ from .infra.entity_naming import (
 _LOGGER = logging.getLogger(__name__)
 
 
+def _invalidate_power_plan(entity, old_value, new_value, direction: str) -> None:
+    """An explicit power setting changes future slot capacity (#978/#1005)."""
+    if old_value == new_value:
+        return
+    coordinator = entity.coordinator
+    entry = getattr(coordinator, "_config_entry", None)
+    hass = getattr(entity, "hass", None)
+    entries = (getattr(hass, "data", {}) or {}).get(DOMAIN) or {}
+    controller = (entries.get(getattr(entry, "entry_id", None)) or {}).get("controller")
+    invalidate = getattr(controller, "invalidate_predictive_plan", None)
+    if callable(invalidate):
+        invalidate(f"{coordinator.name} max {direction} power changed")
+
+
 def _effective_setpoint_max(
     coordinator: MarstekVenusDataUpdateCoordinator,
     kind: str,
@@ -278,6 +292,14 @@ class MarstekVenusNumber(CoordinatorEntity, NumberEntity):
         _LOGGER = getLogger(__name__)
         
         key = self.definition["key"]
+        direction = (
+            "charge" if key == "max_charge_power" else "discharge"
+            if key in ("max_discharge_power", "inverse_max_power") else None
+        )
+        old_configured = (
+            getattr(self.coordinator, f"configured_max_{direction}_power", None)
+            if direction is not None else None
+        )
         # The setpoint registers are re-asserted by the control loop every
         # cycle; refuse the write instead of reverting it silently.
         assert_manual_control(self.hass, self.coordinator, key)
@@ -377,6 +399,9 @@ class MarstekVenusNumber(CoordinatorEntity, NumberEntity):
                 old_value,
                 int(value),
             )
+
+        if direction is not None:
+            _invalidate_power_plan(self, old_configured, int(value), direction)
 
         # Show the written value at once. The entity reads coordinator.data,
         # which only catches up when this key's read group is next polled (up
@@ -1225,6 +1250,7 @@ class MarstekSoftMaxChargeNumber(CoordinatorEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         """Store the ceiling, persist it, and apply it against the device cap now."""
         new_value = int(value)
+        old_value = self.coordinator.user_max_charge_power
         self.coordinator.user_max_charge_power = new_value
         self.coordinator.persist_battery_config("user_max_charge_power", new_value)
         # Reflect immediately without waiting for the next poll.
@@ -1239,6 +1265,7 @@ class MarstekSoftMaxChargeNumber(CoordinatorEntity, NumberEntity):
         if not hasattr(self.coordinator, "_configured_max_charge_power"):
             self.coordinator.max_charge_power = int(effective)
         _LOGGER.info("%s: user_max_charge_power → %dW", self.coordinator.name, new_value)
+        _invalidate_power_plan(self, old_value, new_value, "charge")
         self.async_write_ha_state()
 
     @property
@@ -1288,6 +1315,7 @@ class MarstekSoftMaxDischargeNumber(CoordinatorEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         """Store the ceiling, persist it, and apply it against the device cap now."""
         new_value = int(value)
+        old_value = self.coordinator.user_max_discharge_power
         self.coordinator.user_max_discharge_power = new_value
         self.coordinator.persist_battery_config("user_max_discharge_power", new_value)
         device_cap = None
@@ -1301,6 +1329,7 @@ class MarstekSoftMaxDischargeNumber(CoordinatorEntity, NumberEntity):
         if not hasattr(self.coordinator, "_configured_max_discharge_power"):
             self.coordinator.max_discharge_power = int(effective)
         _LOGGER.info("%s: user_max_discharge_power → %dW", self.coordinator.name, new_value)
+        _invalidate_power_plan(self, old_value, new_value, "discharge")
         self.async_write_ha_state()
 
     @property

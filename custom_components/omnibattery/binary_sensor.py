@@ -359,6 +359,14 @@ class CurtailmentStatusSensor(BinarySensorEntity):
         "selected_discharge_slots",
         "target_soc_by_battery",
         "charge_limit_reasons",
+        # #990: these live values change on each planning evaluation.
+        "evaluation_time",
+        "active_export_target_w",
+        "solar_reserve_remaining_kwh",
+        "opportunistic_space_available_kwh",
+        "opportunistic_charge_limit_w",
+        "current_headroom_kwh",
+        "headroom_deficit_kwh",
     })
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry, controller) -> None:

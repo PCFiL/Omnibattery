@@ -709,10 +709,15 @@ def _charge_hysteresis_latch_is_stale(coordinator) -> bool:
 
 
 from .control.phase_write_lock import serialized_battery_write
+from .control.solar_passthrough import floor_passthrough_w
 
 
 class ChargeDischargeController:
     """Controller to manage charge/discharge logic for all batteries."""
+
+    # PhaseRuntime requires an explicit receipt of the final clamped request;
+    # a wake/recovery success alone does not acknowledge the original command.
+    _phase_command_receipts_supported = True
 
     def __init__(self, hass: HomeAssistant, coordinators: list[MarstekVenusDataUpdateCoordinator], consumption_sensor: str, config_entry: ConfigEntry):
         """Initialize the controller."""
@@ -949,6 +954,9 @@ class ChargeDischargeController:
         # Calculate dynamic anti-windup limits based on total system capacity
         self.max_charge_capacity = self._effective_system_capacity(coordinators, is_charging=True)
         self.max_discharge_capacity = self._effective_system_capacity(coordinators, is_charging=False)
+        self.planning_charge_capacity = self._effective_system_capacity(
+            coordinators, is_charging=True, planning=True
+        )
 
         # Load sharing state: track which batteries were active last cycle.
         # Active-battery lists stay here (sensor.py/switch.py and the control loop
@@ -1226,6 +1234,7 @@ class ChargeDischargeController:
         self._dp_excluded_demand_reeval_count = 0  # claim-driven re-evaluations today (daily cap)
         self._dp_last_eval_solar_remaining_kwh = None  # remaining solar forecast at last DP (re)eval
         self._dp_last_eval_solar_produced_kwh = None  # solar produced when that forecast was read
+        self._dp_last_eval_solar_periods = None  # dated forecast used by the last plan
         self._dp_price_publication_reeval_date = None  # day tomorrow's prices already triggered a replan
         self._dp_solar_forecast_reeval_at = None  # last forecast-driven re-evaluation (cooldown)
         self._dp_solar_forecast_reeval_count = 0  # forecast-driven re-evaluations today (daily cap)
@@ -2223,7 +2232,12 @@ class ChargeDischargeController:
                                 getattr(self, "max_contracted_power", 0.0), 0.0
                             ),
                             self._daily_operation_float(
-                                getattr(self, "max_charge_capacity", 0.0), 0.0
+                                getattr(
+                                    self,
+                                    "planning_charge_capacity",
+                                    getattr(self, "max_charge_capacity", 0.0),
+                                ),
+                                0.0,
                             ),
                         )
                         / 1000.0
@@ -2744,14 +2758,24 @@ class ChargeDischargeController:
             limit = 0
         return max(0, limit)
 
-    def _effective_system_capacity(self, batteries: list, is_charging: bool) -> int:
-        """Return available capacity after applying the optional global cap."""
+    def _effective_system_capacity(
+        self, batteries: list, is_charging: bool, *, planning: bool = False
+    ) -> int:
+        """Return available capacity after applying the optional global cap.
+
+        ``planning`` sums each battery's configured ceiling instead of this
+        cycle's limit: temperature derate, top-of-charge taper, driver
+        telemetry and the active slot's ceiling describe now, not the slot a
+        planner books for later.
+        """
         batteries = [
             coordinator for coordinator in batteries
             if not getattr(coordinator, CONF_BATTERY_MANUAL_MODE_ENABLED, False)
         ]
         total_capacity = sum(
-            self._battery_power_limit(c, is_charging)
+            getattr(c, "effective_max_charge_power", c.max_charge_power)
+            if planning
+            else self._battery_power_limit(c, is_charging)
             for c in batteries
         )
         system_limit = self._configured_system_limit(is_charging)
@@ -2990,6 +3014,11 @@ class ChargeDischargeController:
             self.coordinators,
             is_charging=False,
         )
+        self.planning_charge_capacity = self._effective_system_capacity(
+            self.coordinators,
+            is_charging=True,
+            planning=True,
+        )
 
     def _clamp_to_system_capacity(self, power: float, batteries: list, is_charging: bool) -> float:
         """Clamp a positive direction-specific power request to available capacity."""
@@ -3154,6 +3183,9 @@ class ChargeDischargeController:
                 ),
             )
             limit = _apply_driver_dynamic_limit(coordinator, limit)
+            passthrough = floor_passthrough_w(self, coordinator)
+            if passthrough is not None:
+                limit = min(limit, passthrough)
             return self._apply_slot_power_ceiling(coordinator, False, limit)
 
         limit = getattr(
@@ -4745,9 +4777,25 @@ class ChargeDischargeController:
 
             current_soc = coordinator.data.get("battery_soc", 0)
             effective_min_soc, min_soc_source = self._effective_discharge_min_soc(coordinator)
+            # Independent phase control reads this registry instead of the
+            # fleet allocator. Share its existing hardware-floor re-entry
+            # hysteresis so a one-point rebound cannot drain cells when a
+            # panel-only passthrough (#848) loses its sun.
+            refused_soc = getattr(coordinator, "_discharge_refused_soc", None)
+            if refused_soc is not None and current_soc >= refused_soc + DISCHARGE_MIN_SOC_REENTRY_MARGIN:
+                coordinator._discharge_refused_soc = refused_soc = None
+            if current_soc <= coordinator.min_soc:
+                coordinator._discharge_min_soc_latched = True
+            elif current_soc >= coordinator.min_soc + DISCHARGE_MIN_SOC_REENTRY_MARGIN:
+                coordinator._discharge_min_soc_latched = False
+            at_floor = (
+                current_soc <= effective_min_soc
+                or getattr(coordinator, "_discharge_min_soc_latched", False)
+                or refused_soc is not None
+            )
             # The aggregate, also on a coupled-pack battery: its BMS rotates
             # packs and stops on the total, not on the first pack (issue #545).
-            if current_soc <= effective_min_soc:
+            if at_floor and not floor_passthrough_w(self, coordinator):
                 self.set_discharge_block(
                     "min_soc",
                     "min_soc",
@@ -5355,7 +5403,9 @@ class ChargeDischargeController:
                     coordinator._discharge_min_soc_latched = True
                 elif current_soc >= coordinator.min_soc + DISCHARGE_MIN_SOC_REENTRY_MARGIN:
                     coordinator._discharge_min_soc_latched = False
-                if current_soc > coordinator.min_soc:
+                if floor_passthrough_w(self, coordinator):
+                    available_batteries.append(coordinator)
+                elif current_soc > coordinator.min_soc:
                     if getattr(coordinator, "_discharge_min_soc_latched", False):
                         _LOGGER.debug(
                             "%s: Skipping discharge - min-SOC re-entry hysteresis "
@@ -8183,6 +8233,13 @@ class ChargeDischargeController:
         else:
             net_power = 0
 
+        def accepted_phase_command() -> bool:
+            """Report the final clamped request, never infer it from AC watts."""
+            record = getattr(phase_runtime, "record_accepted_command", None)
+            if owner.startswith("phase:") and callable(record):
+                record(owner, coordinator, net_power)
+            return True
+
         # Engage-grace bookkeeping: stamp the moment either commanded direction
         # starts so non-delivery detection below can give a slow inverter time to
         # engage before judging it. Done before the skip-write short-circuit so
@@ -8402,7 +8459,7 @@ class ChargeDischargeController:
                     coordinator.name, expected_force_mode,
                     int(charge_power), int(discharge_power),
                 )
-                return True
+                return accepted_phase_command()
 
         # A real write that changes the commanded power is about to be issued below:
         # arm the transient burst poll so the delivered-power reading refreshes
@@ -8456,7 +8513,7 @@ class ChargeDischargeController:
                     coordinator.name, expected_force_mode,
                     int(charge_power), int(discharge_power),
                 )
-                return True
+                return accepted_phase_command()
 
             if result.confirmed:
                 # Deferred exact verification: a tolerance-only ACK (exact=False)
@@ -8518,7 +8575,7 @@ class ChargeDischargeController:
                         attempt=attempt,
                         direction=direction,
                     )
-                return True
+                return accepted_phase_command()
 
             # Readback happened but the set-points did not match (mismatch), or the
             # confirmation read never followed (feedback_timeout). Both retryable.
@@ -9324,8 +9381,20 @@ class ChargeDischargeController:
             try:
                 await self._run_control_cycle(now)
             finally:
-                if self._phase_runtime is not None and not getattr(self, "_unloading", False):
-                    await self._phase_runtime.run()
+                try:
+                    if self._phase_runtime is not None and not getattr(self, "_unloading", False):
+                        await self._phase_runtime.run()
+                finally:
+                    # Every completed path (manual/VE, dead meter, planner
+                    # error, settings) must retire an obsolete STARTED card.
+                    # Do this after the phase writer so display I/O cannot
+                    # delay a safety stop or keep a slot's ownership alive.
+                    reconcile = getattr(getattr(self, "_pricing_mgr", None), "reconcile_slot_start_card", None)
+                    if callable(reconcile) and not getattr(self, "_unloading", False):
+                        try:
+                            await reconcile()
+                        except Exception:  # noqa: BLE001 - notification failure is non-fatal
+                            _LOGGER.debug("Predictive notification refresh failed", exc_info=True)
             # A safety-timer tick that found no new meter sample and kept the
             # last command gives PD Min Cycle Interval back, so it doesn't hold
             # off the next meter update. A tick that acted on a new sample
@@ -13156,6 +13225,12 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, opened: li
             hass, consumption_tracker.reset_daily_grid_at_min_soc, hour=0, minute=0, second=5
         )
     )
+
+    # Individual excluded-device removal can leave entities for the old last
+    # index. Remove only recognized orphan IDs belonging to this entry.
+    from .infra.excluded_device_entities import async_remove_orphaned_entities
+    for entity_id in async_remove_orphaned_entities(hass, entry):
+        _LOGGER.info("Removed orphaned excluded-device entity: %s", entity_id)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 

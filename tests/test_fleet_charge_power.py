@@ -138,19 +138,22 @@ def test_slots_sized_at_the_fleet_average_fill_both_batteries():
 # ----------------------------------------------------------------------
 
 
-def _manager(limits: dict | None):
-    controller = SimpleNamespace()
-    if limits is not None:
-        controller._battery_power_limit = lambda coordinator, charging: limits[coordinator]
+def _manager():
+    controller = SimpleNamespace(_battery_power_limit=lambda _c, _charging: 200)
     return PricingManager(SimpleNamespace(), controller)
 
 
-def test_the_engine_reads_each_battery_s_charge_limit():
-    """The limit carries the temperature derate and the taper of that moment."""
-    manager = _manager({"small": 2400, "large": 1800})
-    power = manager._fleet_charge_power_kw(["small", "large"], [4.25, 7.18], 11.43)
+class _Battery(SimpleNamespace):
+    __hash__ = object.__hash__
+
+
+def test_the_engine_reads_each_battery_s_configured_charge_power():
+    """The present taper must not size every later charge slot at 200 W."""
+    small = _Battery(effective_max_charge_power=2400)
+    large = _Battery(effective_max_charge_power=1800)
+    power = _manager()._fleet_charge_power_kw([small, large], [4.25, 7.18], 11.43)
     assert power == pytest.approx(11.43 / (7.18 / 1.8))
 
 
 def test_without_a_per_battery_limit_the_summed_power_stays():
-    assert _manager(None)._fleet_charge_power_kw(["small"], [4.25], 4.0) is None
+    assert _manager()._fleet_charge_power_kw([SimpleNamespace()], [4.25], 4.0) is None

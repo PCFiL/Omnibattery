@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 from collections.abc import Callable
@@ -80,6 +81,10 @@ ZENDURE_MODEL_2400AC_PLUS = "2400ac_plus"
 ZENDURE_MODEL_3000MIX_AC_PLUS = "3000mix_ac_plus"
 ZENDURE_MODEL_4000MIX_AC_PLUS = "4000mix_ac_plus"
 ZENDURE_MODEL_4000MIX_PRO = "4000mix_pro"
+
+# Only this model has confirmed solar passthrough at its minimum SOC (#848).
+_FLOOR_PASSTHROUGH_MODELS = frozenset({ZENDURE_MODEL_2400AC_PRO})
+_FLOOR_PASSTHROUGH_MARGIN_W = 20
 
 # Grid-connected AC limits.  The SolarFlow 800, 800 Plus and 800 Pro all have
 # an 800 W grid output; their AC charging input is limited to 1000 W.  The
@@ -705,6 +710,11 @@ class ZendureLocalDriver(BatteryDriver):
             if prop in props:
                 snapshot[key] = props[prop]
 
+        # This value now authorizes floor passthrough. An omitted reading must
+        # clear the coordinator's merged cache rather than reuse old sunshine.
+        if self._model in _FLOOR_PASSTHROUGH_MODELS:
+            snapshot["solar_power"] = props.get("solarInputPower")
+
         snapshot["control_status"] = (
             "soc_calibration" if props.get("socStatus") == 1 else "active"
         )
@@ -976,6 +986,19 @@ class ZendureLocalDriver(BatteryDriver):
         limit = data.get("output_limit")
         return -int(limit) if limit is not None else None
 
+    def floor_passthrough_w(self, data: dict) -> Optional[int]:
+        """Allow only the 2400 Pro's measured panel power through at its floor."""
+        if self._model not in _FLOOR_PASSTHROUGH_MODELS:
+            return None
+        solar = data.get("solar_power")
+        if (
+            not isinstance(solar, (int, float))
+            or isinstance(solar, bool)
+            or not math.isfinite(solar)
+        ):
+            return None
+        return max(0, int(solar) - _FLOOR_PASSTHROUGH_MARGIN_W)
+
     @property
     def control_dependency_keys(self) -> frozenset:
         # ac_mode + input/output_limit feed net_power_from_data, which the
@@ -984,7 +1007,8 @@ class ZendureLocalDriver(BatteryDriver):
         # control dependencies they would never be polled, net_power_from_data
         # would always return None, the skip would never fire, and the device
         # would be rewritten every PD cycle for nothing.
-        return frozenset({"ac_mode", "input_limit", "output_limit"})
+        # Keep solar telemetry fresh even when its entity is disabled (#848).
+        return frozenset({"ac_mode", "input_limit", "output_limit", "solar_power"})
 
     # --- concrete methods (not on BatteryDriver ABC) ------------------------
     # These mirror the Marstek-side concrete API so the coordinator can call

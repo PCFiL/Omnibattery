@@ -31,6 +31,12 @@ class PhaseDryRunSensor(SensorEntity):
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_icon = "mdi:chart-bell-curve-cumulative"
     _attr_should_poll = False
+    # #990 adapted for independent PD: the numeric dry-run sensors already
+    # retain grid/error/delta history. Do not duplicate every sample in this
+    # status sensor's attributes. Ownership and safety transitions stay recorded.
+    _unrecorded_attributes = frozenset({
+        "grid_power_w", "error_w", "proposed_delta_w", "battery_measured_power_w",
+    })
 
     def __init__(self, hass, entry, phase, coordinators):
         self.hass = hass
@@ -244,6 +250,10 @@ class PhasePerformanceSensor(SensorEntity):
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_icon = "mdi:chart-timeline-variant"
     _attr_should_poll = False
+    # A successful command can occur on every cycle. Keep rolling quality
+    # windows (RMS, MAE, deadband and eligibility), faults and failovers in
+    # history: they have no independent numeric entities in this fork.
+    _unrecorded_attributes = frozenset({"commands_accepted"})
 
     def __init__(self, hass, entry, phase, tracker):
         self.hass = hass

@@ -19,6 +19,7 @@ from custom_components.omnibattery.infra.coordinator import (
 def _number_entity(key: str, *, venus_e: bool):
     entity = object.__new__(MarstekVenusNumber)
     entity.definition = {"key": key, "max": 2500}
+    entity.async_write_ha_state = Mock()
     entity.coordinator = SimpleNamespace(
         data={key: 2500},
         needs_software_power_cap=venus_e,
@@ -110,6 +111,7 @@ async def test_zendure_inverse_max_power_updates_effective_discharge_limit():
 
     entity = object.__new__(MarstekVenusNumber)
     entity.definition = {"key": "inverse_max_power", "max": 4000}
+    entity.async_write_ha_state = Mock()
     entity.coordinator = coordinator
     entity.hass = SimpleNamespace(data={})
     entity._scale = 1.0

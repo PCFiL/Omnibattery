@@ -56,7 +56,8 @@ jobs:
                 tests/test_config_backup.py \
                 tests/test_domain_migration.py \
                 tests/test_system_uid_migration.py \
-                tests/test_stop_event_956.py
+                tests/test_stop_event_956.py \
+                tests/test_recorder_phase_ha.py
               ;;
             upstream-backports)
               # Keep the targeted upstream adapters independently visible;
@@ -83,7 +84,17 @@ jobs:
                 tests/test_arome_forecast_adapter.py \
                 tests/test_fleet_charge_power.py \
                 tests/test_predictive_physical_limits.py \
-                tests/test_phase_demand_profile.py
+                tests/test_phase_demand_profile.py \
+                tests/test_recorder_backport_1612.py \
+                tests/test_planning_backports_1612.py \
+                tests/test_solar_revisions_1612.py \
+                tests/test_slot_notification_backport_1612.py \
+                tests/test_reserve_error_backport_1612.py \
+                tests/test_excluded_device_orphans.py \
+                tests/test_excluded_device_config_flow.py \
+                tests/test_external_loads.py \
+                tests/test_zendure_floor_passthrough.py \
+                tests/test_phase_system_power_budget.py
               ;;
             historical-regressions)
               # Explicit proof that all four historical failures are exercised
@@ -108,7 +119,8 @@ jobs:
                 tests/test_phase_safety_regressions.py \
                 tests/test_command_ownership.py \
                 tests/test_battery_manual_mode.py \
-                tests/test_control_cycle_scheduling.py
+                tests/test_control_cycle_scheduling.py \
+                tests/test_phase_system_power_budget.py
               ;;
             nightly-charging)
               # Exercise the real HA imports, planner, controller and phase

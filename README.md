@@ -11,10 +11,10 @@
 - Hoymiles MS-A2 and HiBattery MQTT models
 
 > [!NOTE]
-> **PCFiL fork (v1.6.11):** This repository includes additional three-phase
+> **PCFiL fork (v1.6.12):** This repository includes additional three-phase
 > predictive charging, EDF Tempo, AROME forecasting and safety improvements
 > beyond the [original ffunes/Omnibattery project](https://github.com/ffunes/Omnibattery).
-> See [fork-specific behaviour](#pcfil-fork-three-phase-predictive-charging-v1611)
+> See [fork-specific behaviour](#pcfil-fork-three-phase-predictive-charging-v1612)
 > and the [changelog](CHANGELOG.md). Features documented on the original
 > project's website may differ from this fork.
 
@@ -61,7 +61,7 @@ Full documentation (configuration, features, entities, troubleshooting) is avail
 
 **[Upstream Omnibattery documentation](https://ffunes.github.io/Omnibattery/)** (general features).
 
-For this fork's additional features, see the [three-phase charging guide below](#pcfil-fork-three-phase-predictive-charging-v1611), [Tempo preview and phase recovery](docs/tempo-preview.md), [EDF Tempo](site-docs/features/edf-tempo.md), [AROME solar forecasts](site-docs/features/arome-solar-forecast.md), and [CHANGELOG.md](CHANGELOG.md).
+For this fork's additional features, see the [three-phase charging guide below](#pcfil-fork-three-phase-predictive-charging-v1612), [Tempo preview and phase recovery](docs/tempo-preview.md), [EDF Tempo](site-docs/features/edf-tempo.md), [AROME solar forecasts](site-docs/features/arome-solar-forecast.md), and [CHANGELOG.md](CHANGELOG.md).
 
 ## Requirements
 
@@ -72,7 +72,7 @@ For this fork's additional features, see the [three-phase charging guide below](
 | Wireless connection | Required for Zendure SolarFlow 4000 Mix AC+, 3000 Mix AC+, 2400 AC+ and 2400 AC Pro |
 | Grid sensor | HA sensor measuring total grid consumption (e.g. Shelly EM3, Neurio, smart meter) |
 | Network | Battery reachable by IP from Home Assistant |
-| Home Assistant | Recent version (tested on 2024.x+) |
+| Home Assistant | HACS declares 2024.4.1 minimum; this backport is tested on 2026.10.4 |
 | Solar forecast *(optional)* | Prefer a sensor providing the production remaining today in kWh (Solcast, Forecast.Solar, …); whole-day sensors remain supported during the transition. |
 
 ## Installation
@@ -138,7 +138,7 @@ If the old config entries were deleted from *Settings → Devices & Services* be
 
 After migration, system entities keep their old `marstek_venus_system_*` IDs. If you want to rename them, go to **Settings → Devices & Services → Omnibattery → ⋯ → Recreate entity IDs**. This renames them in-place with history preserved, but any automations, templates, or Energy dashboard entries that reference the old IDs must be updated manually.
 
-## PCFiL fork: three-phase predictive charging (v1.6.11)
+## PCFiL fork: three-phase predictive charging (v1.6.12)
 
 The PCFiL fork keeps the original battery integrations and PD regulation while
 adding EDF Tempo-aware, per-phase **Time Slot** charging. The scenario is three
@@ -146,6 +146,45 @@ independently measured phases with batteries explicitly mapped to **L1, L2,
 and L3**. The ordinary global energy balance remains in use, but no longer
 limits the plan to a single fleet-wide deficit: a genuine shortfall on L3
 can create a phase-local charge reservation even when L2 is already full.
+
+### Selected 1.6.12 backports
+
+- **Recorder:** volatile diagnostic attributes are excluded from history while
+  live attributes, entity states and real power/energy/SOC statistics remain
+  available. Phase quality windows and fault/failover indicators keep their
+  history. Existing database rows are not deleted.
+- **Planning power:** future slots use configured battery charge ceilings,
+  still bounded by system and phase limits. The last-percent charging taper
+  or current temperature derating cannot shrink an entire later night's plan.
+  Live commands continue to obey those instantaneous protections.
+- **Dated AROME revisions:** Time Slot and Dynamic Pricing compare the
+  remaining dated curve for today and tomorrow at a **0.1 kWh** threshold,
+  with a **30-minute cooldown**. Missing coverage remains unknown; explicit
+  zero production remains valid data. Midnight does not silence this path.
+- **System power limits:** optional charge and discharge budgets apply to each
+  independent phase writer, with separate accounting for each direction.
+  An import on one phase does not create discharge capacity on another.
+  Unconfirmed command reductions do not release capacity for a peer phase.
+- **Reserves and weekly charging:** the configured weekly start/end and the
+  per-battery 100% maintenance remain authoritative, even if a battery was
+  full recently. A predictive planner error suspends reserve top-ups until a
+  successful dispatch, retains the stored discharge floor, and leaves
+  phase-local low-SOC recovery available.
+- **Notifications and excluded devices:** a fixed dynamic-price slot reports
+  its own kWh. Its STARTED card is cleared after all exit paths, including EV
+  pause, manual takeover and errors. Special devices can be removed one at a
+  time and optional sensors can be cleared. Activity states must match a
+  recognized whole word (for example `Charging` or `on`); `Discharging`,
+  `Ready to Charge` and `Charging (solar)` do not count as active charging.
+- **SolarFlow 2400 Pro:** at the SOC floor, fresh measured panel power can
+  supply the house with a 20 W margin. Missing solar telemetry cannot retain
+  an old allowance; minimum-SOC rebound protection applies on L1/L2/L3.
+  This device-specific allowance does not alter MIX PRO/AC+ models.
+
+This is a selective update on configuration schema **16**, with the same HACS
+layout, dependencies and existing notification/entity identifiers. It does
+not migrate to upstream 2.0's schema 22 or change EV pause priority. See the
+[validation and source references](site-docs/backport-1.6.12-validation.md).
 
 ### How phase energy requirements are calculated
 
@@ -188,7 +227,7 @@ For the EDF Tempo setup, authorized grid-charging hours are **22:00–06:00
 Europe/Paris**, including the period across midnight. Charging is evaluated
 at the beginning of the permitted slot and blocked outside that window.
 
-| Situation | Behaviour in v1.6.11 |
+| Situation | Behaviour in v1.6.12 |
 | --- | --- |
 | Entering a configured HC window | Immediate evaluation with current SOC and forecasts |
 | Predictive grid charging **active** | Full re-evaluation after **30 minutes** |
@@ -196,6 +235,7 @@ at the beginning of the permitted slot and blocked outside that window.
 | Monitoring inputs | Check every **60 seconds**, without an automatic power write |
 | A single battery loses at least **5 SOC points** | Early re-evaluation, independent of fleet-average SOC |
 | Learned daytime demand changes by at least **1.0 kWh** on one phase | Early re-evaluation with updated per-phase allocation |
+| Dated solar curve for the remaining today/tomorrow changes by **0.1 kWh** or more | Shared forecast re-evaluation with a **30-minute cooldown**, including changes across midnight |
 | Dated AROME 06:00–22:00 curve for the HC-following day changes by **1.5 kWh** or more (sum of hourly differences) | Early re-evaluation, including shifts in production timing |
 | Several input changes close together | **5-minute cooldown** between ordinary early recalculations |
 | Planning settings change | Re-plan after a **3-second debounce**; safety cutoffs remain immediate |
@@ -297,6 +337,10 @@ No kWh value displayed in the preview is a direct battery power command.
   capped relay cooldown and independent, acknowledged direction-change
   handoffs on all three phases. Tempo, AROME, morning reserves and EV/manual
   ownership keep their existing control rules.
+
+- **v1.6.12:** Recorder history reductions, configured future charging power,
+  dated-forecast updates, optional system budgets for independent phases,
+  planner-error reserve safety and notification/excluded-device fixes.
 
 Zendure AC+ deep standby requires 15 minutes of confirmed idle telemetry,
 no off-grid output, no calibration, and (on MIX AC+) an explicitly disabled

@@ -37,6 +37,14 @@ class _DirectionTransition:
     meter_after: datetime | None = None
 
 
+@dataclass
+class _PhaseCommandReceipt:
+    """Evidence from the final guarded writer for this one awaited call."""
+
+    requested_w: float
+    accepted_w: float | None = None
+
+
 def configured_channels(entry, coordinators):
     """Resolve user-configured battery names and HA power sensors strictly."""
     raw = entry.data.get(KEY, [])
@@ -113,6 +121,66 @@ class PhaseRuntime:
         self._grid_charge_pending_w: dict[str, float] = {}
         self._grid_charge_observed_raise: dict[str, tuple[float, datetime]] = {}
         self._direction_transitions: dict[str, _DirectionTransition] = {}
+        # Optional system limits are two independent budgets. Opposite flows
+        # on different phases must never cancel each other's reservation.
+        self._system_power_reserved: dict[str, tuple[float, float]] = {}
+        self._command_receipts: dict[str, _PhaseCommandReceipt] = {}
+
+    def record_accepted_command(self, owner, battery, net_power):
+        """Receive the final, clamped setpoint only after the writer accepts it.
+
+        The coordinator's commanded fields describe intent even on lost ACKs.
+        They are therefore not sufficient evidence for acknowledging a lower
+        request in the phase planner or freeing another phase's system budget.
+        """
+        if not isinstance(owner, str) or not owner.startswith("phase:"):
+            return
+        phase = owner[6:]
+        receipt = self._command_receipts.get(phase)
+        channel = self.by_phase.get(phase)
+        if receipt is None or channel is None or channel.battery_key != battery.name:
+            return
+        try:
+            value = float(net_power)
+        except (TypeError, ValueError):
+            return
+        if (
+            isinstance(net_power, bool) or not isfinite(value)
+            or abs(value) > abs(receipt.requested_w)
+            or value * receipt.requested_w < 0
+        ):
+            return
+        receipt.accepted_w = value
+
+    async def _write_phase_power(self, phase, battery, requested_w, *, force_write=False):
+        """Write once and reserve the actual accepted or uncertain setpoint."""
+        receipt = _PhaseCommandReceipt(requested_w)
+        self._command_receipts[phase] = receipt
+        try:
+            accepted = await self.controller._set_battery_power(
+                battery, max(0, requested_w), max(0, -requested_w),
+                owner=f"phase:{phase}", force_write=force_write,
+            )
+        except Exception:
+            self._reserve_grid_charge_attempt(phase, requested_w, accepted=False)
+            raise
+        finally:
+            self._command_receipts.pop(phase, None)
+        if (
+            getattr(self.controller, "_phase_command_receipts_supported", False)
+            and receipt.accepted_w is None
+        ):
+            # A recovery/wake can return True without accepting the original
+            # request. Only an explicit final-writer receipt acknowledges it.
+            accepted = False
+        # Lightweight third-party/test writers may only implement the bool
+        # contract; absent an explicit receipt, reserve the original request.
+        actual = (
+            receipt.accepted_w if accepted and receipt.accepted_w is not None
+            else requested_w
+        )
+        self._reserve_grid_charge_attempt(phase, actual, accepted=bool(accepted))
+        return bool(accepted), actual
 
     def _refresh_grid_charge_feedback(self, wall_now):
         """Reserve attempted watts until AC and both meters have caught up.
@@ -188,6 +256,9 @@ class PhaseRuntime:
                 and all(stamp is not None and stamp >= settled_after
                         for stamp in (sample_stamp, phase_stamp, global_stamp))
             )
+            self._refresh_system_power_reservation(
+                phase, battery, measured, attempt, settled,
+            )
             previous = self._grid_charge_feedback_w.get(phase, 0.0)
             prior = self.manager.planner.states[channel.battery_key]
             if measured is None:
@@ -251,7 +322,10 @@ class PhaseRuntime:
         reserved = max(command_w, old.reserved_w if old is not None else command_w)
         # Revalidation is often a no-op at the driver. Do not keep moving the
         # settling deadline ahead of a slower (but still fresh) grid meter.
-        started = old.at if old is not None and old.requested_w == command_w else dt_util.utcnow()
+        started = (
+            old.at if old is not None and old.requested_w == command_w
+            and (old.accepted or not accepted) else dt_util.utcnow()
+        )
         self._grid_charge_attempts[phase] = _GridChargeAttempt(
             command_w, reserved, started, monotonic(), accepted,
         )
@@ -263,6 +337,125 @@ class PhaseRuntime:
             + max(0.0, after - before)
         )
         self._grid_charge_pending_w[phase] = max(before, after)
+        charge, discharge = self._system_power_reserved.get(phase, (0.0, 0.0))
+        self._system_power_reserved[phase] = (
+            max(charge, command_w, 0.0), max(discharge, -command_w, 0.0),
+        )
+
+    @staticmethod
+    def _nonnegative_power(value):
+        """Treat malformed optional telemetry as absent, never as spare watts."""
+        if isinstance(value, bool):
+            return None
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return None
+        return max(0.0, value) if isfinite(value) else None
+
+    def _configured_system_cap(self, charging):
+        getter = getattr(self.controller, "_configured_system_limit", None)
+        return self._nonnegative_power(getter(charging)) if callable(getter) else 0.0
+
+    def _unknown_system_power(self, battery, charging):
+        """No AC sample at startup cannot establish an idle peer battery."""
+        key = "charge" if charging else "discharge"
+        ceiling = self._nonnegative_power(getattr(
+            battery, f"effective_max_{key}_power",
+            getattr(battery, f"max_{key}_power", None),
+        ))
+        return ceiling if ceiling is not None else (self._configured_system_cap(charging) or 0.0)
+
+    def _refresh_system_power_reservation(self, phase, battery, measured, attempt, settled):
+        """Release directional watts only after accepted, settled feedback.
+
+        A failed ACK or an old AC reading cannot fund a new command on another
+        phase. A positive charging request and a negative discharge request
+        use separate totals, even when their net grid power would be zero.
+        """
+        if not any(self._configured_system_cap(direction) for direction in (True, False)):
+            return
+        previous = self._system_power_reserved.get(phase)
+        if previous is None:
+            previous = (
+                self._unknown_system_power(battery, True),
+                self._unknown_system_power(battery, False),
+            ) if measured is None else (max(0.0, measured), max(0.0, -measured))
+        requested = attempt.requested_w if attempt is not None else 0.0
+        current = (
+            max(0.0, measured or 0.0, requested,
+                self._nonnegative_power(getattr(battery, "commanded_charge_power", 0)) or 0.0),
+            max(0.0, -(measured or 0.0), -requested,
+                self._nonnegative_power(getattr(battery, "commanded_discharge_power", 0)) or 0.0),
+        )
+        if attempt is not None and attempt.accepted and settled:
+            self._system_power_reserved[phase] = current
+        else:
+            self._system_power_reserved[phase] = tuple(
+                max(old, new) for old, new in zip(previous, current, strict=True)
+            )
+
+    def _system_power_limits(self, phase, charge_limit, discharge_limit):
+        """Bound one phase by the remaining same-direction system capacity.
+
+        Preserve existing phase orders before spending spare capacity, in the
+        configured dispatch order. This never redistributes a local PD error
+        or permits importing on one phase to enlarge another's discharge cap.
+        """
+        from homeassistant.util import dt as dt_util
+        wall_now = dt_util.utcnow()
+        for charging, limit in ((True, charge_limit), (False, discharge_limit)):
+            cap = self._configured_system_cap(charging)
+            if not cap:
+                continue
+            index = 0 if charging else 1
+            reserved = sum(
+                watts[index] for other, watts in self._system_power_reserved.items()
+                if other != phase
+            )
+            # Batteries outside this runtime still consume the optional
+            # system budget. Their owner remains authoritative: observe them,
+            # but never issue a command on their behalf.
+            for other in self.controller.coordinators:
+                if other.name in self.active_batteries:
+                    continue
+                data = other.data or {}
+                if "ac_power" in data:
+                    key, sign = "ac_power", -1
+                elif DELIVERED_AC_POWER_KEY in data:
+                    key, sign = DELIVERED_AC_POWER_KEY, 1
+                else:
+                    key, sign = "battery_power", 1
+                raw = data.get(key)
+                try:
+                    measured = float(raw) * sign
+                    if isinstance(raw, bool) or not isfinite(measured):
+                        raise ValueError
+                except (TypeError, ValueError):
+                    measured = None
+                times = getattr(other, "_key_update_times", None)
+                if times is not None:
+                    stamp = times.get(key)
+                    try:
+                        fresh = stamp is not None and 0 <= (wall_now - stamp).total_seconds() <= 15
+                    except (TypeError, AttributeError):
+                        fresh = False
+                    if not fresh:
+                        measured = None
+                commanded = self._nonnegative_power(getattr(
+                    other, "commanded_charge_power" if charging else "commanded_discharge_power", None,
+                ))
+                observed = (
+                    max(0.0, measured if charging else -measured)
+                    if measured is not None else self._unknown_system_power(other, charging)
+                )
+                reserved += max(observed, commanded or 0.0)
+            allowed = min(limit, max(0.0, cap - reserved))
+            if charging:
+                charge_limit = allowed
+            else:
+                discharge_limit = allowed
+        return charge_limit, discharge_limit
 
     def _performance(self, phase):
         """Return optional instrumentation without affecting battery control."""
@@ -309,15 +502,14 @@ class PhaseRuntime:
             return phase in self._stop_confirmed
         self._last_stop_attempt[phase] = now
         try:
-            ok = await self.controller._set_battery_power(
-                battery, 0, 0, owner=f"phase:{phase}", force_write=True,
+            ok, _actual = await self._write_phase_power(
+                phase, battery, 0, force_write=True,
             )
         except Exception:
             _LOGGER.exception(
                 "Phase %s: 0W safety command failed unexpectedly", phase
             )
             ok = False
-        self._reserve_grid_charge_attempt(phase, 0, accepted=ok)
         perf = self._performance(phase)
         if perf is not None:
             perf.command(accepted=ok, standby=True)
@@ -502,6 +694,14 @@ class PhaseRuntime:
         if not self.active_batteries or ctl.manual_mode_enabled or ctl.ev_charging_pause_enabled:
             for phase in self._direction_transitions:
                 self._invalidate_direction_stop(phase)
+            if any(self._configured_system_cap(direction) for direction in (True, False)):
+                # The manual/pause handler may have stopped the hardware
+                # outside this runtime. On resumption establish fresh accepted
+                # zero orders before reconciling its old system reservations.
+                # This issues no writes while another owner is active.
+                for phase in self.by_phase:
+                    self._initialized.discard(phase)
+                    self._invalidate_stop_ack(phase)
             return
         # Lazy restoration keeps this optional feature inert when disabled.
         # It does not depend on the dashboard being open or the sensor enabled.
@@ -597,6 +797,9 @@ class PhaseRuntime:
 
             max_charge = max(0, ctl._battery_power_limit(battery, True))
             max_discharge = max(0, ctl._battery_power_limit(battery, False))
+            max_charge, max_discharge = self._system_power_limits(
+                phase, max_charge, max_discharge,
+            )
             if ctl.get_charge_blockers(battery):
                 max_charge = 0
             if ctl.get_discharge_blockers(battery):
@@ -622,13 +825,11 @@ class PhaseRuntime:
                     ok = await self._force_zero(channel, battery, now=now)
                 else:
                     self._invalidate_stop_ack(phase)
-                    ok = await ctl._set_battery_power(
-                        battery, max(0, limited), max(0, -limited),
-                        owner=f"phase:{phase}", force_write=True,
+                    ok, actual = await self._write_phase_power(
+                        phase, battery, limited, force_write=True,
                     )
-                    self._reserve_grid_charge_attempt(phase, limited, accepted=ok)
                     if ok:
-                        self.manager.acknowledge(phase, limited, now=now)
+                        self.manager.acknowledge(phase, actual, now=now)
                 # Reducing discharge increases import. Reserve that attempted
                 # increase even on an uncertain ACK; never credit an unmeasured
                 # charge reduction as spare headroom for the following phases.
@@ -764,12 +965,11 @@ class PhaseRuntime:
                     if rate_limited:
                         self.safety_status[phase] = f"{forced_charge_mode}_rate_limited"
                         continue
-                    stopped = await ctl._set_battery_power(
-                        battery, 0, 0, owner=f"phase:{phase}"
+                    stopped, _actual = await self._write_phase_power(
+                        phase, battery, 0,
                     )
-                    # Stopping discharge may increase import even if its ACK
-                    # is lost. Reserve that attempt for following phases too.
-                    self._reserve_grid_charge_attempt(phase, 0, accepted=stopped)
+                    # The wrapper reserves this stop's potential import
+                    # increase even if the acknowledgement was lost.
                     if stopped:
                         self.manager.acknowledge(phase, 0, now=now)
                         self.safety_status[phase] = (
@@ -815,18 +1015,18 @@ class PhaseRuntime:
                     continue
                 if request != 0:
                     self._invalidate_stop_ack(phase)
-                    ok = await ctl._set_battery_power(
-                        battery, request, 0, owner=f"phase:{phase}",
+                    ok, actual = await self._write_phase_power(
+                        phase, battery, request,
                     )
                     # An uncertain ACK is not evidence that the inverter
                     # ignored the request. Keep its potential import reserved.
-                    self._reserve_grid_charge_attempt(phase, request, accepted=ok)
                 else:
                     # A lost ACK may have left a positive command in flight
                     # while both the planner and native telemetry still say 0.
                     ok = await self._force_zero(channel, battery, now=now)
+                    actual = 0
                 if ok:
-                    self.manager.acknowledge(phase, request, now=now)
+                    self.manager.acknowledge(phase, actual, now=now)
                     self.safety_status[phase] = f"{forced_charge_mode}_charge_command_accepted"
                 else:
                     self.safety_status[phase] = f"{forced_charge_mode}_charge_command_unconfirmed"
@@ -872,16 +1072,14 @@ class PhaseRuntime:
                 continue
             if proposed != 0:
                 self._invalidate_stop_ack(phase)
-            ok = await ctl._set_battery_power(
-                battery, max(0, proposed), max(0, -proposed),
-                owner=f"phase:{phase}",
+            ok, actual = await self._write_phase_power(
+                phase, battery, proposed,
             )
-            self._reserve_grid_charge_attempt(phase, proposed, accepted=ok)
             perf = self._performance(phase)
             if perf is not None:
                 perf.command(accepted=ok)
             if ok:
-                self.manager.acknowledge(phase, proposed, now=now)
+                self.manager.acknowledge(phase, actual, now=now)
                 self.safety_status[phase] = "normal_command_accepted"
             else:
                 self.safety_status[phase] = "normal_command_unconfirmed"

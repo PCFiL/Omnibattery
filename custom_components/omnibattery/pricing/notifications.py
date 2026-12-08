@@ -595,8 +595,18 @@ def format_slot_start_notification(
     )
 
     title = f"Predictive Charging STARTED ({slot.price:.4f} {unit})"
+    # #955: a fixed slot quota describes the actual plan; the contracted
+    # import limit alone can make a tiny top-up look like hours at full power.
+    target = (getattr(schedule, "slot_energy_targets_kwh", None) or {}).get(slot)
+    if slot in (getattr(schedule, "slot_charge_to_end", None) or ()) or not (target or 0) > 0.005:
+        target = None
+    charge_line = (
+        f"⚡ Charging {float(target):.2f} kWh in this slot"
+        if target is not None
+        else f"⚡ Charging at max {min(max_contracted_power, peak_limit) if peak_limit else max_contracted_power:g}W"
+    )
     message = (
-        f"⚡ Charging at max {min(max_contracted_power, peak_limit) if peak_limit else max_contracted_power:g}W\n"
+        f"{charge_line}\n"
         f"Slot: {slot.start.strftime('%H:%M')}-{slot.end.strftime('%H:%M')}\n"
         f"{next_slot_str} · {remaining_str}"
     )

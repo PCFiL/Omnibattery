@@ -1,5 +1,51 @@
 # Changelog
 
+## [1.6.12] - 2026-12-08
+
+### Selected upstream backports with independent L1/L2/L3 control
+
+- **Recorder (#990):** exclude fast-changing diagnostic attributes from the
+  database while keeping live state and attributes. Real power, energy and SOC
+  statistics remain intact. Fork phase quality windows, safety/failover and
+  fault counters remain recordable; existing history is not deleted.
+- **Predictive charge power (#984/#978):** size future slots using configured
+  per-battery ceilings, system limits and phase import headroom. Instantaneous
+  temperature/taper/driver limits still constrain live commands. Account for
+  room a presently full battery can have after supplying its load, without
+  transferring a phase's reserve to another. Power setting changes re-plan.
+- **Dated AROME forecasts:** Time Slot and Dynamic Pricing react to a 0.1 kWh
+  revision of the remaining dated today/tomorrow curve, at most every 30 minutes.
+  Date rollover and missing-versus-zero coverage remain explicit. Existing
+  active/inactive HC refresh and larger phase-input change triggers remain.
+- **Discharge and phase power limits (#1005):** energy projections, sale and
+  pre-discharge honor the optional system discharge ceiling. The independent
+  runtime enforces separate charge/discharge budgets without offsetting flows
+  between phases. Unconfirmed reductions do not release a peer's budget.
+- **Reserves and weekly charge (#1006 adaptation):** preserve the fork's explicit
+  weekly start, per-battery maintenance at 100%, hysteresis and exact window end.
+  Do not skip a weekly run because a battery was full recently. A failed
+  predictive dispatch now suspends stored-reserve top-ups until a successful
+  step, while keeping its discharge floor and phase-local low-SOC recovery.
+- **Notifications (#955):** show the fixed slot's own kWh where available;
+  retire the STARTED card on normal stop, error, dead meter, settings, manual
+  takeover and EV pause. Restore only a still-current eligible plan. Existing
+  notification IDs and titles are retained.
+- **Excluded devices (#975):** match whole activity states, allow optional
+  sensors to be cleared and remove a single device with its options preserved.
+  Clean only recognized orphan entity IDs for the edited entry after reload.
+- **Zendure 2400 Pro (#848):** panel-only passthrough at the SOC floor uses
+  fresh solar power minus 20 W. Missing/invalid solar readings clear the
+  allowance. Mirror existing minimum-SOC rebound hysteresis in the blocker
+  registry used by independent phases. MIX 4000 models do not use this exception.
+
+The five approved lots remain on configuration schema **16**, with unchanged
+HACS layout, domain, runtime requirements and existing entity identifiers.
+No upstream 2.0 schema migration, new optimizer, NumPy dependency, SOC range
+change or grid-import priority override is introduced. EV pause remains absolute.
+
+Exact sources, adaptations, executed tests and pre-existing test failures:
+[1.6.12 validation report](site-docs/backport-1.6.12-validation.md).
+
 ## [1.6.11] - 2026-11-30
 
 ### Selected upstream fixes with independent L1/L2/L3 control

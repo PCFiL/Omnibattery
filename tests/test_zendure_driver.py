@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from custom_components.omnibattery.drivers.zendure import (
+    ZENDURE_MODEL_2400AC_PRO,
     NUMBER_DEFINITIONS,
     SELECT_DEFINITIONS,
     SENSOR_DEFINITIONS,
@@ -359,8 +360,45 @@ def test_control_dependency_keys_cover_net_power_inputs():
     # net_power_from_data reads these; they must stay polled though their
     # entities are disabled, so the skip-if-unchanged guard can fire.
     assert _driver().control_dependency_keys == frozenset(
-        {"ac_mode", "input_limit", "output_limit"}
+        {"ac_mode", "input_limit", "output_limit", "solar_power"}
     )
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [({"solar_power": 122}, 102), ({"solar_power": 0}, 0),
+     ({"solar_power": None}, None), ({}, None),
+     ({"solar_power": float("nan")}, None),
+     ({"solar_power": float("inf")}, None),
+     ({"solar_power": True}, None), ({"solar_power": "122"}, None)],
+)
+def test_floor_passthrough_is_panel_power_less_a_margin(data, expected):
+    # #848: what a 2400 Pro at min SOC can send from its panels to the house.
+    drv = ZendureLocalDriver("192.0.2.1", model=ZENDURE_MODEL_2400AC_PRO)
+    assert drv.floor_passthrough_w(data) == expected
+
+
+@pytest.mark.parametrize("model", [
+    ZENDURE_MODEL_SOLARFLOW_800_PRO,
+    ZENDURE_MODEL_4000MIX_PRO,
+    ZENDURE_MODEL_4000MIX_AC_PLUS,
+])
+def test_floor_passthrough_only_on_the_2400_pro(model):
+    drv = ZendureLocalDriver("192.0.2.1", model=model)
+    assert drv.floor_passthrough_w({"solar_power": 500}) is None
+
+
+async def test_floor_passthrough_clears_a_missing_solar_reading():
+    """An incomplete poll cannot keep authorizing yesterday's panel watts."""
+    drv = ZendureLocalDriver(
+        "192.0.2.1", model=ZENDURE_MODEL_2400AC_PRO,
+        session=_session(get_data={"properties": {"electricLevel": 10}}),
+    )
+    cache = {"battery_soc": 10, "solar_power": 500}
+    assert drv.floor_passthrough_w(cache) == 480
+    cache.update(await drv.read_telemetry(["battery_soc", "solar_power"]))
+    assert cache["solar_power"] is None
+    assert drv.floor_passthrough_w(cache) is None
 
 
 # ---------------------------------------------------------------------------

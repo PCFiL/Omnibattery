@@ -644,10 +644,10 @@ def test_solar_forecast_reeval_respects_cooldown():
     assert manager._is_solar_forecast_reeval(_CLAIM_NOW) is True
 
 
-def test_solar_forecast_reeval_respects_daily_cap():
+def test_solar_forecast_reeval_ignores_legacy_daily_cap():
     ctrl = _forecast_ctrl(13.1, _dp_solar_forecast_reeval_count=4)
     manager = _forecast_mgr(ctrl, 4.1, produced=1.8)
-    assert manager._is_solar_forecast_reeval(_CLAIM_NOW) is False
+    assert manager._is_solar_forecast_reeval(_CLAIM_NOW) is True
 
 
 def test_refresh_solar_forecast_reference_stores_both_halves():
@@ -1040,9 +1040,9 @@ def test_read_remaining_solar_reading_rejects_a_clock_mapped_legacy_forecast():
         assert _reading_mgr(conversion)._read_remaining_solar_reading(_CLAIM_NOW) is None
 
 
-def test_solar_forecast_reeval_cap_re_arms_on_a_new_day():
-    # Time slot mode has no daily reset block, so a spent cap stamped with an
-    # earlier day must roll over on its own.
+def test_solar_forecast_reeval_ignores_a_legacy_cap_from_yesterday():
+    # Only the thirty-minute cooldown governs forecast revisions now; an old
+    # in-memory cap/date cannot prevent a safe re-evaluation.
     ctrl = _forecast_ctrl(
         13.1,
         _dp_solar_forecast_reeval_count=4,
@@ -1050,17 +1050,17 @@ def test_solar_forecast_reeval_cap_re_arms_on_a_new_day():
     )
     manager = _forecast_mgr(ctrl, 4.1, produced=1.8)
     assert manager._is_solar_forecast_reeval(_CLAIM_NOW) is True
-    assert ctrl._dp_solar_forecast_reeval_count == 0
+    assert ctrl._dp_solar_forecast_reeval_count == 4  # unused, not reset
 
 
-def test_solar_forecast_reeval_cap_holds_within_the_stamped_day():
+def test_solar_forecast_reeval_ignores_a_legacy_cap_from_today():
     ctrl = _forecast_ctrl(
         13.1,
         _dp_solar_forecast_reeval_count=4,
         _dp_solar_forecast_reeval_date=_CLAIM_NOW.date(),
     )
     manager = _forecast_mgr(ctrl, 4.1, produced=1.8)
-    assert manager._is_solar_forecast_reeval(_CLAIM_NOW) is False
+    assert manager._is_solar_forecast_reeval(_CLAIM_NOW) is True
 
 
 # ----------------------------------------------------------------------
@@ -1092,7 +1092,7 @@ def test_time_slot_re_evaluates_when_the_forecast_moves():
     asyncio.run(engine.handle_time_slot_predictive_charging())
     assert calls["activate"] == 1
     assert ctrl.grid_charging_active is True
-    assert ctrl._dp_solar_forecast_reeval_count == 1
+    assert ctrl._dp_solar_forecast_reeval_at is not None
 
 
 def test_refresh_excluded_demand_reference_stores_the_raw_reading():

@@ -157,9 +157,9 @@ def planning_charge_profile(controller, coordinators, *, now=None, slots=()):
     that limitation is explicit in diagnostics. A phase's energy is never
     moved to a different phase to conceal an impossible target.
     """
-    limit = getattr(controller, "_battery_power_limit", None)
-    if not callable(limit):
-        return None, {}, []
+    # Future slots use the configured/device ceiling. This cycle's SOC taper,
+    # temperature derating and live driver limit are enforced by PhaseRuntime,
+    # but must not size an entire later night at the last-percent trickle (#984).
     runtime = getattr(controller, "_phase_runtime", None)
     channels = {
         c.battery_key: c for c in getattr(runtime, "channels", ()) or () if c.enabled
@@ -176,7 +176,10 @@ def planning_charge_profile(controller, coordinators, *, now=None, slots=()):
     diagnostics = {}
     for battery in coordinators:
         try:
-            watts = _finite(limit(battery, True))
+            watts = _finite(getattr(
+                battery, "effective_max_charge_power",
+                getattr(battery, "max_charge_power", None),
+            ))
         except (AttributeError, TypeError, ValueError):
             return None, {}, []
         if watts is None:
