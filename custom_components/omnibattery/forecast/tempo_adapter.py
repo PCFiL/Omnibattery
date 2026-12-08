@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 from ..const import CHARGE_EFFICIENCY, PREDICTIVE_MODE_TIME_SLOT, WEEKDAY_MAP
 from ..control.edf_tempo import is_tempo_offpeak, read_tempo_snapshot
+from ..control.grid_charge_limits import phase_grid_import_limit_w
 from ..control.phase_soc_recovery import settings_for
 from ..control.phase_config import channel_data
 from ..control.phase_meter_fallback import select_phase_meter
@@ -377,8 +378,8 @@ def build_snapshot(hass, entry, controller, profile, now):
                 cp = finite(getattr(controller, "capacity_protection_limit", None))
                 if cp is not None and cp > 0 and grid is not None:
                     grid = min(grid, cp)
-            phase = finite(entry.data.get("tempo_phase_import_limit_w", 2500))
-            if grid is None or phase is None:
+            phase = phase_grid_import_limit_w(controller)
+            if grid is None or grid <= 0 or phase <= 0:
                 raise MissingForecast("grid_limits_unknown")
             enabled = (reason == "weekly_full" or
                        (getattr(controller, "predictive_charging_enabled", False)

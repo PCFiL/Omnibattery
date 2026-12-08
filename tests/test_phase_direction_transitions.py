@@ -27,6 +27,7 @@ def frozen_homeassistant_clock(monkeypatch):
 class Controller:
     def __init__(self, *, latencies=(3.0, 3.0, 3.0)):
         self.config_entry = SimpleNamespace(entry_id="direction_test", data={
+            "max_contracted_power": 7500,  # 2500 W grid import per phase
             "phase_pd_channels": [
                 {"phase": phase, "battery": f"BAT_{phase}",
                  "grid_sensor": f"sensor.grid_{phase.lower()}", "enabled": True,

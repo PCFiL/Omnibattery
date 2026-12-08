@@ -3268,7 +3268,7 @@ class ChargeDischargeController:
         local_planning_keys = (
             CONF_CHARGING_TIME_SLOT,
             "weekly_full_charge_start", "weekly_full_charge_end",
-            "tempo_phase_import_limit_w", CONF_THREE_PHASE_ENABLED,
+            "max_contracted_power", CONF_THREE_PHASE_ENABLED,
             CONF_PHASE_1_CURRENT_SENSOR, CONF_PHASE_2_CURRENT_SENSOR,
             CONF_PHASE_3_CURRENT_SENSOR,
             "phase_1_fuse_size", "phase_2_fuse_size", "phase_3_fuse_size",

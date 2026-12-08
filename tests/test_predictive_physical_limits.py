@@ -124,6 +124,9 @@ def phase_manager(*, p3_load=1500, learned=True):
     ctrl = SimpleNamespace(
         coordinators=batteries,
         config_entry=SimpleNamespace(data={"tempo_phase_import_limit_w": 2500}),
+        # A real 7.5 kW contract provides this fixture's 2.5 kW/phase
+        # envelope, independently of the 3 kW battery power ceiling.
+        max_contracted_power=7500.0,
         _phase_runtime=SimpleNamespace(channels=channels, _fallback_by_phase={}),
         _phase_demand_profile=profile,
         _battery_power_limit=lambda _c, _charging: 3000.0,
@@ -189,6 +192,93 @@ def test_missing_future_phase_history_is_explicit_and_not_invented():
     assert rates == [2500.0] * 3
     assert detail["L3"]["source"] == "configured_phase_ceiling"
     assert detail["L3"]["net_load_w"] is None
+
+
+@pytest.mark.parametrize("legacy_budget", [0, 2500, 3000, "invalid"])
+@pytest.mark.parametrize("house_w,charge_w", [
+    (0, 3000), (3000, 3000), (7000, 3000), (8000, 2000),
+    (9500, 500), (10000, 0), (11000, 0),
+])
+def test_30kw_contract_keeps_battery_power_separate_from_house_and_ev(house_w, charge_w, legacy_budget):
+    manager, batteries = phase_manager()
+    ctrl = manager._controller
+    ctrl.max_contracted_power = 30000
+    ctrl.config_entry.data["tempo_phase_import_limit_w"] = legacy_budget
+    ctrl._phase_demand_profile.forecast_hourly_residual_w = lambda: {
+        phase: {22: house_w} for phase in ("L1", "L2", "L3")
+    }
+    slots = [PriceSlot(NOW, NOW + timedelta(hours=1), 0.0)]
+
+    rates, details = planning_charge_limits(ctrl, batteries, now=NOW, slots=slots)
+
+    assert rates == [charge_w] * 3
+    assert all(row["net_load_w"] == house_w for row in details.values())
+    assert all(rate <= battery.max_charge_power for rate, battery in zip(rates, batteries))
+    if house_w <= 10000:
+        assert all(house_w + rate <= 10000 for rate in rates)
+        assert sum(rates) + 3 * house_w <= 30000
+
+
+def test_asymmetric_load_and_battery_limits_remain_local_with_a_30kw_contract():
+    manager, batteries = phase_manager()
+    ctrl = manager._controller
+    ctrl.max_contracted_power = 30000
+    for battery, watts in zip(batteries, (3000, 1200, 2200), strict=True):
+        battery.effective_max_charge_power = watts
+    ctrl._phase_demand_profile.forecast_hourly_residual_w = lambda: {
+        "L1": {22: 8000}, "L2": {22: 3000}, "L3": {22: 9500},
+    }
+    rates, _details = planning_charge_limits(
+        ctrl, batteries, now=NOW, slots=[PriceSlot(NOW, NOW + timedelta(hours=1), 0.0)],
+    )
+    assert rates == [2000, 1200, 500]
+
+
+@pytest.mark.parametrize("contract", [None, 0, -30000, float("nan"), float("inf"), "invalid", True])
+def test_unknown_contract_cannot_fund_a_phase_charge_plan(contract):
+    manager, batteries = phase_manager()
+    ctrl = manager._controller
+    ctrl.max_contracted_power = contract
+    rates, _details = planning_charge_limits(
+        ctrl, batteries, now=NOW, slots=[PriceSlot(NOW, NOW + timedelta(hours=1), 0.0)],
+    )
+    assert rates == [0, 0, 0]
+
+
+@pytest.mark.parametrize("phase_index", [0, 1, 2])
+def test_30kw_contract_never_raises_an_existing_phase_fuse_envelope(phase_index):
+    from custom_components.omnibattery.const import PHASE_NOMINAL_VOLTAGE_V, PHASE_BATTERY_POWER_FACTOR
+
+    manager, batteries = phase_manager()
+    ctrl = manager._controller
+    ctrl.max_contracted_power = 30000
+    ctrl._phase_power_limiter = SimpleNamespace(enabled=True)
+    ctrl.config_entry.data[f"phase_{phase_index + 1}_fuse_size"] = 40
+    ctrl._phase_demand_profile.forecast_hourly_residual_w = lambda: {
+        phase: {22: 7000} for phase in ("L1", "L2", "L3")
+    }
+    rates, _details = planning_charge_limits(
+        ctrl, batteries, now=NOW, slots=[PriceSlot(NOW, NOW + timedelta(hours=1), 0.0)],
+    )
+    expected = [3000.0] * 3
+    expected[phase_index] = 40 * PHASE_NOMINAL_VOLTAGE_V * PHASE_BATTERY_POWER_FACTOR - 7000
+    assert rates == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("active_count", [1, 2])
+def test_disabled_pd_channels_do_not_expand_remaining_phases_import_capacity(active_count):
+    manager, batteries = phase_manager()
+    ctrl = manager._controller
+    ctrl.max_contracted_power = 30000
+    ctrl._phase_runtime.channels = ctrl._phase_runtime.channels[:active_count]
+    ctrl._phase_demand_profile.forecast_hourly_residual_w = lambda: {
+        phase: {22: 9500} for phase in ("L1", "L2", "L3")
+    }
+    rates, _details = planning_charge_limits(
+        ctrl, batteries[:active_count], now=NOW,
+        slots=[PriceSlot(NOW, NOW + timedelta(hours=1), 0.0)],
+    )
+    assert rates == [500.0] * active_count
 
 
 def _physical_phase_plan(manager, batteries, *, energy=6.0, now=NOW, slots=None, deadlines=()):

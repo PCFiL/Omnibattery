@@ -1,5 +1,35 @@
 # Changelog
 
+## [1.6.13] - 2026-12-08
+
+### Separate battery charging power from house and EV grid import
+
+- **Independent L1/L2/L3 charging:** weekly, Tempo, predictive and low-SOC
+  recovery now use each battery's effective charge-power limit and a separate
+  contractual grid allowance of `max_contracted_power / 3` per physical phase.
+  With 3000 W batteries and a 30000 W contract, a phase already using 3000 W
+  for house/EV can still charge its battery at 3000 W. At 8500 W house/EV,
+  charging is capped at 1500 W. A lightly loaded phase cannot lend its grid
+  allowance to an overloaded one, even with fewer than three active batteries.
+- **Planning and preview:** use the same contractual phase allowance, while
+  preserving configured battery power, phase fuse constraints in planning,
+  the aggregate import ceiling and any lower global peak-shaving cap.
+- **Settings and diagnostics:** remove the obsolete Tempo phase-import field
+  from the form. Its stored value is retained for compatibility but ignored;
+  it is not converted into a second battery ceiling. Battery settings and the
+  configured contract are the authoritative limits. The existing diagnostic
+  now shows the true total grid allowance per phase.
+- **Safety:** preserve ramped increases, immediate protective reductions,
+  measured AC feedback and reservations for unconfirmed commands. A retained
+  SOC reserve may not stop a discharge if that would exceed the contractual
+  phase allowance. Invalid contractual limits refuse scheduled grid charge.
+
+Independent PD, AROME, Tempo timing, weekly start/end and full-charge holding,
+explicit EV pause, manual ownership and physical current/BMS protections remain
+in place. Configuration schema **16**, HACS layout, dependencies and entity
+identifiers are unchanged. Tests use simulated battery transport, not a live
+installation; details are in the [validation report](site-docs/fix-1.6.13-grid-charge-validation.md).
+
 ## [1.6.12] - 2026-12-08
 
 ### Selected upstream backports with independent L1/L2/L3 control

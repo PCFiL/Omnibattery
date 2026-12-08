@@ -42,6 +42,7 @@ class FakeController:
         )))
         self.manual_mode_enabled = False
         self.ev_charging_pause_enabled = False
+        self.max_contracted_power = 7500  # Three physical phases of 2500 W.
         self.writes = []
 
     def _is_battery_manual_owned(self, c): return False

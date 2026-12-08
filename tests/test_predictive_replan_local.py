@@ -15,7 +15,7 @@ from tests.test_time_slot_overnight_regressions import handler_manager
 @pytest.mark.parametrize("key,before,after", [
     ("weekly_full_charge_start", "22:30", "23:00"),
     ("weekly_full_charge_end", "05:30", "06:00"),
-    ("tempo_phase_import_limit_w", 2500, 2000),
+    ("max_contracted_power", 7500, 30000),
     ("three_phase_enabled", False, True),
     ("phase_3_fuse_size", 20, 16),
     ("phase_3_current_sensor", "sensor.old", "sensor.new"),

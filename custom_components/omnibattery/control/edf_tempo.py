@@ -217,13 +217,19 @@ def publish_tempo_diagnostics(hass: Any, now: datetime, controller: Any = None) 
             "mode": plan.mode,
             "control_enabled": bool(getattr(controller, "tempo_grid_charge_enabled", False)),
             "control_active": bool(getattr(controller, "_tempo_charge_active", False)),
-            "phase_import_limit_w": (controller.config_entry.data.get(
-                "tempo_phase_import_limit_w", 2500
-            ) if controller else None),
+            "phase_import_limit_w": _phase_import_limit(controller),
             "phases": phase_batteries,
         },
     )
     return plan
+
+
+def _phase_import_limit(controller):
+    """Expose the same contractual grid allowance used by the phase owner."""
+    if controller is None:
+        return None
+    from .grid_charge_limits import phase_grid_import_limit_w
+    return phase_grid_import_limit_w(controller)
 
 
 def phase_tempo_charge_request(
@@ -233,8 +239,12 @@ def phase_tempo_charge_request(
 ) -> float:
     """Bound a phase charge setpoint by live phase and global import headroom.
 
-    All watt values are positive for grid import / battery charging. This
-    is a pure planner; hardware limits/communication ownership still live in
+    All watt values are positive for grid import / battery charging. The
+    phase import limit includes household, EV and battery consumption; the
+    battery maximum applies only to the battery. ``previous_command_w`` is
+    settled, measured AC delivery already present in the grid reading, not
+    an unconfirmed requested setpoint. This is a pure planner; hardware
+    limits/communication ownership still live in
     PhaseRuntime and the controller. An overload may reduce power immediately.
     """
     values = (grid_power_w, previous_command_w, battery_max_charge_w,

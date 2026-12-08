@@ -129,6 +129,8 @@ jobs:
               python -m pytest -v --junitxml="$report" \
                 tests/test_nightly_charge_orchestration.py \
                 tests/test_nightly_realistic_inputs.py \
+                tests/test_weekly_grid_charge_headroom.py \
+                tests/test_grid_charge_limits.py \
                 tests/test_phase_morning_reserve.py \
                 tests/test_predictive_reserve_runtime.py \
                 tests/test_predictive_reserve_recharge.py \

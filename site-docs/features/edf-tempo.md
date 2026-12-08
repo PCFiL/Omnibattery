@@ -14,8 +14,11 @@ EDF Tempo, RTE Tempo and Tarif EDF Home Assistant integrations.
    meters and their permitted fallback sensors. For Zendure, disable Zendure
    HEMS so its internal controller does not overwrite Omnibattery setpoints.
 4. Omnibattery > Configure > EDF Tempo: explicitly enable
-   **Automatic Tempo grid charging**. Set the *per-phase grid import limit*
-   (default 2500 W; available range 500–4000 W).
+   **Automatic Tempo grid charging**. Configure maximum charging power on each
+   battery and the total contract in the existing power settings. Each phase
+   receives one third of that contract as its total house + EV + battery
+   import allowance. For 30000 W and 3000 W batteries, those separate ceilings
+   are 10000 W grid import and 3000 W battery charging per phase.
 5. View the **EDF Tempo** section under Omnibattery dashboard > Control.
 
 ## Logic
@@ -42,6 +45,12 @@ EDF Tempo, RTE Tempo and Tarif EDF Home Assistant integrations.
 - A single controller cycle reserves the requested global grid import
   increments across all phases. Existing max contracted power, temperature,
   BMS, per-device charge limits, and exclusive phase command ownership apply.
+- The old Tempo phase-import setting is ignored from 1.6.13 and no longer
+  appears in the form. Its small 2500/3000 W budget previously included house
+  and EV demand, which could prevent battery charging for an entire night.
+  Ordinary EV consumption only reduces remaining contractual headroom;
+  explicit EV pause remains absolute. Weekly, predictive and low-SOC recovery
+  use the same separate battery and contractual phase limits.
 - Zendure hardware `socSet` is temporarily raised to 100% and the configured
   cutoff restored at the end of the night, subject to user/manual ownership.
 
@@ -52,7 +61,8 @@ when power/phase import limits, the available eight-hour period, battery faults,
 BMS limits or missing meters prevent completion. Check the three phase safety
 statuses and SOC values in the dashboard.
 
-The initial implementation has unit-level planning tests but is not yet proven
-on live Zendure hardware. Validate first in a supervised test, preferably with
-small configured power and fresh Shelly phase measurements. Do not treat a
-GitHub merge as confirmation that Home Assistant has loaded the new code.
+Regression tests execute the controller, planner and Zendure writer with
+simulated device transport and meter readings; they do not prove operation on
+live hardware. After upgrading, verify the loaded version and fresh Shelly
+phase readings during a supervised charge. A GitHub update does not install
+the new code in Home Assistant.

@@ -101,7 +101,7 @@ def _three_phase_manager(forecast_daytime):
     for phase, soc in zip(("L1", "L2", "L3"), (90.0, 90.0, 14.0)):
         battery = Battery(
             name=phase, min_soc=10.0, max_soc=100.0,
-            max_charge_power=3000.0, max_discharge_power=3000.0,
+            max_charge_power=2500.0, max_discharge_power=3000.0,
             data={"battery_soc": soc, "battery_total_energy": 8.0},
         )
         batteries.append(battery)
@@ -119,8 +119,9 @@ def _three_phase_manager(forecast_daytime):
         diagnostics={},
     )
     controller._charge_ceiling_soc = lambda _battery: 100.0
-    controller._battery_power_limit = lambda _battery, _charging: 3000.0
-    controller.config_entry.data["tempo_phase_import_limit_w"] = 2500
+    controller._battery_power_limit = lambda _battery, charging: 2500.0 if charging else 3000.0
+    # Keep each battery's 2.5 kW charge rate for the deadline regressions;
+    # the retired Tempo charging budget no longer sets grid headroom.
     controller.max_contracted_power = 9000.0
     controller.max_charge_capacity = 9000.0
     return manager, batteries

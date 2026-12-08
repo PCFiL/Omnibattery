@@ -80,14 +80,17 @@ async def zendure_night(night):
     ctl.grid_charging_active = True
     ctl._phase_predictive_targets = {battery.name: 60 for battery in batteries}
     ctl._predictive_charge_target_soc = {battery: 60 for battery in batteries}
+    # Physical non-battery demand is independently adjustable on each phase.
+    # Existing feedback regressions retain their 300 W default household load.
+    phase_loads = [300.0, 300.0, 300.0]
 
-    async def tick(seconds=10, *, meters=True, global_meter=True):
+    async def tick(seconds=10, *, meters=True, global_meter=True, dispatch=True):
         night.freezer.tick(seconds)
         if meters:
             phase_powers = [
-                300 + report["properties"].get("gridInputPower", 0)
+                load + report["properties"].get("gridInputPower", 0)
                 - report["properties"].get("outputHomePower", 0)
-                for report in reports
+                for load, report in zip(phase_loads, reports, strict=True)
             ]
             if global_meter:
                 night.hass.states.async_set(
@@ -104,12 +107,21 @@ async def zendure_night(night):
             battery.data = {**snapshot, "battery_total_energy": 10.0}
             battery._key_update_times = {key: dt_util.utcnow() for key in snapshot}
         ctl._refresh_battery_charge_limit_blocks()
-        await ctl._phase_runtime.run()
+        if dispatch:
+            await ctl._phase_runtime.run()
 
     def deliver_latest():
         for report, session in zip(reports, sessions, strict=True):
             props = report["properties"]
-            requested = session.post.call_args.kwargs["json"]["properties"]
+            # A weekly cutoff update is not a power command. Apply only the
+            # latest actual mode/setpoint request when simulating delivery.
+            requested = next((
+                call.kwargs["json"]["properties"]
+                for call in reversed(session.post.call_args_list)
+                if "acMode" in call.kwargs["json"]["properties"]
+            ), None)
+            if requested is None:
+                continue
             props.update(requested)
             charging = requested.get("inputLimit", 0) if requested["acMode"] == 1 else 0
             discharging = requested.get("outputLimit", 0) if requested["acMode"] == 2 else 0
@@ -119,6 +131,7 @@ async def zendure_night(night):
     yield SimpleNamespace(
         controller=ctl, batteries=batteries, reports=reports,
         sessions=sessions, tick=tick, night=night, deliver_latest=deliver_latest,
+        phase_loads=phase_loads,
     )
 
 
@@ -179,7 +192,7 @@ async def test_accepted_but_undelivered_charge_is_reasserted(zendure_night, mode
 async def test_unmeasured_attempts_keep_global_and_phase_headroom_reserved(zendure_night):
     state = zendure_night
     state.controller._predictive_charge_ceiling = lambda: 2500
-    state.controller.config_entry.data["tempo_phase_import_limit_w"] = 1000
+    state.controller.max_contracted_power = 3000  # 1000 W grid import per phase
     for _ in range(12):
         await state.tick()
         requested = [battery.commanded_charge_power for battery in state.batteries]
@@ -194,8 +207,9 @@ async def test_device_revert_after_one_hour_resumes_real_ac_charge(zendure_night
     for _ in range(8):
         await state.tick()
         state.deliver_latest()
-    # The normal 7000 W contract binds before three 2500 W phase ceilings.
-    assert [report["properties"]["gridInputPower"] for report in state.reports] == [2200, 2200, 1700]
+    # A 7000 W contract permits 7000/3 W of grid import on each physical
+    # phase, minus its 300 W household load; hardware writes round down.
+    assert [report["properties"]["gridInputPower"] for report in state.reports] == [2033] * 3
     writes_before = [session.post.call_count for session in state.sessions]
     await state.tick()
     assert [session.post.call_count for session in state.sessions] == writes_before
@@ -211,7 +225,7 @@ async def test_device_revert_after_one_hour_resumes_real_ac_charge(zendure_night
     for _ in range(5):
         state.deliver_latest()
         await state.tick()
-    assert [battery.data["ac_delivered_power"] for battery in state.batteries] == [2200, 2200, 1700]
+    assert [battery.data["ac_delivered_power"] for battery in state.batteries] == [2033] * 3
 
 
 @pytest.mark.asyncio
@@ -219,7 +233,7 @@ async def test_device_revert_after_one_hour_resumes_real_ac_charge(zendure_night
 async def test_dc_solar_is_not_credited_as_grid_charge(zendure_night, missing_ac):
     state = zendure_night
     state.controller._predictive_charge_ceiling = lambda: 2500
-    state.controller.config_entry.data["tempo_phase_import_limit_w"] = 1000
+    state.controller.max_contracted_power = 3000
     for report in state.reports:
         report["properties"]["outputPackPower"] = 2000
         if missing_ac:
@@ -236,7 +250,7 @@ async def test_dc_solar_is_not_credited_as_grid_charge(zendure_night, missing_ac
 async def test_ac_return_before_meter_does_not_release_headroom(zendure_night):
     state = zendure_night
     state.controller._predictive_charge_ceiling = lambda: 2500
-    state.controller.config_entry.data["tempo_phase_import_limit_w"] = 1000
+    state.controller.max_contracted_power = 3000
     await state.tick()
     await state.tick()
     state.deliver_latest()
@@ -364,7 +378,7 @@ async def test_manual_owner_replaces_old_automatic_reservation_without_auto_writ
 async def test_late_ac_return_after_one_hour_waits_for_both_grid_meters(zendure_night):
     state = zendure_night
     state.controller._predictive_charge_ceiling = lambda: 2500
-    state.controller.config_entry.data["tempo_phase_import_limit_w"] = 1000
+    state.controller.max_contracted_power = 3000
     for _ in range(8):
         await state.tick()
     state.night.freezer.tick(3600)
@@ -386,7 +400,7 @@ async def test_delayed_charge_after_zero_ack_keeps_its_unmetered_ac_reserved(zen
     state = zendure_night
     ctl = state.controller
     ctl._predictive_charge_ceiling = lambda: 2500
-    ctl.config_entry.data["tempo_phase_import_limit_w"] = 1000
+    ctl.max_contracted_power = 3000
     await state.tick()
     await state.tick()  # unconfirmed physical delivery of 700 + 700 + 200 W
     ctl.grid_charging_active = False

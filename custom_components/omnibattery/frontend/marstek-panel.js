@@ -7166,7 +7166,7 @@ class MarstekVenusPanel extends HTMLElement {
         "—" : Number(a.price_eur_kwh).toFixed(4) + " €/kWh"],
       ["Commande Tempo", !a.control_enabled ? "Désactivée" :
         a.control_active ? "Charge réseau autorisée" : "En attente"],
-      ["Plafond import/phase", a.phase_import_limit_w == null ? "—" :
+      ["Plafond réseau/phase (maison + VE + batterie)", a.phase_import_limit_w == null ? "—" :
         a.phase_import_limit_w + " W"],
     ];
     const info = card.querySelector('[data-tempo-body="true"]');

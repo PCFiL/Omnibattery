@@ -46,6 +46,7 @@ def clock(monkeypatch):
 def forced_controller(mode):
     ctl = FakeController(300)
     ctl.config_entry.entry_id = "phase_safety_regressions"
+    ctl.config_entry.data["max_contracted_power"] = 7500
     ctl.coordinators[0].data = {"battery_soc": 15}
     ctl._tempo_charge_active = mode == "tempo"
     ctl.weekly_full_charge_enabled = mode == "weekly"

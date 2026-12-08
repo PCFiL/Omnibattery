@@ -68,6 +68,7 @@ class NightController:
         self._tempo_charge_active = False
         self.weekly_full_charge_enabled = False
         self.capacity_active = False
+        self.max_contracted_power = 30000.0
         self.global_ceiling = 12000.0
         self._phase_power_limiter = PhasePowerLimiter(self.hass, self.config_entry, self)
         self.writes = []
@@ -185,7 +186,7 @@ async def test_heating_above_charge_budget_keeps_reserve_until_0600(
     ctl = NightController(night_clock, physical_protection=physical_protection)
     runtime = phase_runtime.PhaseRuntime(ctl)
     await establish_reserve(ctl, runtime, night_clock)
-    ctl.phase_load = 4000  # Heating + hot water exceed the 2500 W charging cap.
+    ctl.phase_load = 4000  # The obsolete 2500 W Tempo budget must not drain SOC.
     after_charge = len(ctl.writes)
     for hour, minute in ((0, 0), (1, 0), (2, 0), (5, 59)):
         night_clock.now = datetime(2026, 11, 28, hour, minute, tzinfo=PARIS)
@@ -217,7 +218,7 @@ async def test_reserve_survives_runtime_reload_under_heating_load(night_clock):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("protection", ["phase_fuse", "global_import", "capacity"])
+@pytest.mark.parametrize("protection", ["phase_fuse", "phase_contract", "global_import", "capacity"])
 async def test_real_electrical_protection_can_still_use_reserved_energy(night_clock, protection):
     ctl = NightController(night_clock, physical_protection=True)
     runtime = phase_runtime.PhaseRuntime(ctl)
@@ -225,6 +226,9 @@ async def test_real_electrical_protection_can_still_use_reserved_energy(night_cl
     ctl.phase_load = 4000
     if protection == "phase_fuse":
         ctl.current_override = 26.0
+    elif protection == "phase_contract":
+        ctl.phase_load = 10000
+        ctl.current_override = 10.0  # Isolate the contractual watt safeguard.
     elif protection == "global_import":
         ctl.other_load = 8100
     else:
@@ -255,7 +259,7 @@ def test_uncertain_physical_current_does_not_force_a_protective_discharge_stop(n
 @pytest.mark.asyncio
 async def test_import_budget_still_limits_new_grid_charge(night_clock):
     ctl = NightController(night_clock)
-    ctl.phase_load = 2400
+    ctl.phase_load = 9900  # The contract, not the former Tempo budget, is binding.
     runtime = phase_runtime.PhaseRuntime(ctl)
     await runtime.run()
     night_clock.now += timedelta(seconds=10)
@@ -295,7 +299,7 @@ async def test_reserve_recharges_without_live_quota_and_retries_stop(night_clock
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("load, expected_charge", [(2400, 100), (3000, 0)])
+@pytest.mark.parametrize("load, expected_charge", [(9900, 100), (10000, 0)])
 async def test_reserve_top_up_obeys_charge_import_budget(night_clock, load, expected_charge):
     ctl = NightController(night_clock)
     runtime = phase_runtime.PhaseRuntime(ctl)
@@ -304,8 +308,33 @@ async def test_reserve_top_up_obeys_charge_import_budget(night_clock, load, expe
     ctl.phase_load = load
     night_clock.now = datetime(2026, 11, 28, 2, tzinfo=PARIS)
     await runtime.run()
-    assert ctl.battery.data["battery_power"] == expected_charge
-    assert ctl.writes[-1][2] == 0
+    if expected_charge:
+        assert ctl.battery.data["battery_power"] == expected_charge
+        assert ctl.writes[-1][2] == 0
+    else:
+        # A true phase overload releases the economic SOC hold so protective
+        # discharge can reduce import. It may never add charging demand.
+        assert ctl.battery.data["battery_power"] < 0
+        assert ctl.writes[-1][1] == 0
+        assert runtime.predictive_soc_hold_status["L2"]["state"] == "suspended_for_safety"
+
+
+@pytest.mark.asyncio
+async def test_reserve_cannot_stop_discharge_that_keeps_phase_below_contract(night_clock):
+    ctl = NightController(night_clock)
+    runtime = phase_runtime.PhaseRuntime(ctl)
+    await establish_reserve(ctl, runtime, night_clock)
+    ctl.phase_load = 11000
+    ctl.other_load = 0
+    ctl.battery.data["battery_power"] = -2000
+    runtime.manager.planner.states[ctl.battery.name].last_command_w = -2000
+    night_clock.now = datetime(2026, 11, 28, 2, tzinfo=PARIS)
+    before = len(ctl.writes)
+    await runtime.run()
+    assert runtime.predictive_soc_hold_status["L2"]["state"] == "suspended_for_safety"
+    assert ctl.battery.data["battery_power"] <= -2000
+    assert all(discharge >= 2000 and charge == 0
+               for _at, charge, discharge, _owner in ctl.writes[before:])
 
 
 @pytest.mark.asyncio

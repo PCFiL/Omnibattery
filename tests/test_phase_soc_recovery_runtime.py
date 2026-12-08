@@ -32,7 +32,7 @@ class Controller:
         self.coordinators = [Battery("B1", 50), Battery("B2", 50), Battery("B3", 7)]
         self.config_entry = NS(entry_id="entry", data={
             KEY: {"L3": RecoverySettings(True).to_dict()},
-            "tempo_phase_import_limit_w": 2500,
+            "max_contracted_power": 7500,
             "phase_pd_channels": [{"phase": f"L{i}", "battery": f"B{i}", "grid_sensor": f"sensor.l{i}",
                 "enabled": True, "min_command_interval_s": 5, "max_step_w": 800} for i in range(1,4)],
         })

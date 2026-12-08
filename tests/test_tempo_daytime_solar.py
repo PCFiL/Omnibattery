@@ -62,6 +62,7 @@ class SolarController:
         )
         self._phase_predictive_targets = {}
         self.consumption_sensor = "sensor.grid"
+        self.max_contracted_power = 7500
         self.today = today
         self.tomorrow = tomorrow
         self.net_load = dict.fromkeys(PHASES, 300)

@@ -158,11 +158,18 @@ def test_unknown_or_conflicting_tempo_never_invents_red(env,warning,color):
 
 def test_weekly_exact_minutes_and_exclusive_end(env):
     env.ctl.weekly_full_charge_enabled = True
+    # Give the ten-minute timing test an explicit 7.5 kW battery ceiling.
+    # The retired Tempo import budget must not supply a hidden power limit.
+    env.ctl.max_contracted_power = 30000
+    for battery in env.ctl.coordinators:
+        battery.max_charge_power = 2500
     env.entry.data.update(weekly_full_charge_start="22:10", weekly_full_charge_end="22:20")
     nxt = build(env)["next_window"]
     assert nxt["reason"] == "weekly_full"
     # Ten exact minutes, not an extra minute or a rounded 15-minute bin.
-    assert nxt["planned_battery_kwh"] <= 7.5 * 10/60 * adapter.CHARGE_EFFICIENCY + .002
+    assert nxt["planned_battery_kwh"] == pytest.approx(
+        7.5 * 10/60 * adapter.CHARGE_EFFICIENCY, abs=.001,
+    )
 
 
 def test_completed_current_weekly_cycle_keeps_full_charge_window_owner(env):

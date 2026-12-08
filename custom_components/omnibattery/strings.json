@@ -1592,10 +1592,9 @@
       },
       "edf_tempo": {
         "title": "EDF Tempo — pre-red charging",
-        "description": "Charge to 100% in off-peak hours before red days, including consecutive red days. Requires EDF Tempo, RTE, predictive charging and phase safety. Disabled by default.",
+        "description": "Charge to 100% in off-peak hours before red days, including consecutive red days. Requires EDF Tempo, RTE, predictive charging and phase safety. Disabled by default. Battery settings define maximum battery charge power. Household, EV and battery import together are limited to one third of the configured contract per phase and to the overall grid limit. The former Tempo phase-import setting is no longer used.",
         "data": {
-          "tempo_grid_charge_enabled": "Enable automatic Tempo grid charging",
-          "tempo_phase_import_limit_w": "Per-phase grid import limit for Tempo charging (W)"
+          "tempo_grid_charge_enabled": "Enable automatic Tempo grid charging"
         }
       }
     },

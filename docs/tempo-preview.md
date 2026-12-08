@@ -65,6 +65,13 @@ Ordre des demandes automatiques par phase :
 charge prédictive ordinaire**. Les modes manuel, Pause VE, secours, propriétaires
 externes, indisponibilités et blocages de sécurité restent prioritaires.
 Les plafonds batterie/phase/contrat et la rampe existante sont conservés.
+Depuis la version **1.6.13**, le plafond de charge vient du réglage propre à
+chaque batterie ; le plafond réseau par phase vaut **abonnement total / 3**.
+Ainsi, avec 30 000 W d'abonnement et des batteries réglées à 3 000 W, une
+consommation maison + VE de 3 000 W permet encore 3 000 W de recharge ; à
+8 500 W, la recharge se limite à 1 500 W. Le plafond global et les protections
+de courant restent appliqués. L'ancien petit plafond Tempo est ignoré et
+retiré du formulaire. Une pause VE explicitement activée reste prioritaire.
 Le budget réseau réserve aussi une augmentation tentée dont l'acquittement est
 incertain, y compris l'arrêt d'une décharge, avant de traiter la phase suivante.
 

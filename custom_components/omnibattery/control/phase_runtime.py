@@ -607,11 +607,16 @@ class PhaseRuntime:
                 if measured is not None and isfinite(float(measured)):
                     release_w = max(release_w, -float(measured))
             margin = max(50.0, channel.deadband_w)
-            # The Tempo per-phase import setting is a budget for ADDING grid
-            # charge. It is not the phase's breaker rating. Treating it as a
-            # discharge emergency drains an accepted overnight reserve whenever
-            # ordinary heating or a water heater exceeds that charging budget.
-            # Use only an explicitly configured physical current envelope here.
+            # Retaining SOC may not stop a discharge that currently keeps the
+            # phase inside its contractual envelope. This is the real grid
+            # allowance, not the historical small Tempo charging budget.
+            from .grid_charge_limits import phase_grid_import_limit_w
+            phase_limit = phase_grid_import_limit_w(ctl)
+            if (phase_limit <= 0 or not isfinite(float(phase_grid_w))
+                    or float(phase_grid_w) + release_w >= phase_limit - margin):
+                return True
+            # Configured current/fuse protection remains an independent,
+            # potentially tighter bound than the contractual watt ceiling.
             limiter = getattr(ctl, "_phase_power_limiter", None)
             if limiter is not None and getattr(limiter, "enabled", False):
                 physical_phase = limiter._battery_phase(battery)
@@ -908,6 +913,13 @@ class PhaseRuntime:
             if forced_charge_mode is not None:
                 self._last_grid_charge_owner[phase] = forced_charge_mode
                 from .edf_tempo import phase_tempo_charge_request
+                from .grid_charge_limits import phase_grid_import_limit_w
+
+                phase_import_limit = phase_grid_import_limit_w(ctl)
+                if phase_import_limit <= 0:
+                    await self._force_zero(channel, battery, now=now)
+                    self.safety_status[phase] = f"{forced_charge_mode}_grid_contract_invalid"
+                    continue
 
                 # A fresh global grid meter is mandatory: if unavailable,
                 # actively request safe standby rather than charging blindly.
@@ -953,9 +965,7 @@ class PhaseRuntime:
                 # in a later controller cycle.
                 old_signed_w = delivered
                 if old_signed_w < 0:
-                    phase_headroom = float(
-                        ctl.config_entry.data.get("tempo_phase_import_limit_w", 2500)
-                    ) - float(selected.reading.power_w)
+                    phase_headroom = phase_import_limit - float(selected.reading.power_w)
                     release_w = abs(old_signed_w)
                     if min(phase_headroom, remaining) < release_w:
                         self.safety_status[phase] = (
@@ -996,9 +1006,7 @@ class PhaseRuntime:
                     grid_power_w=float(selected.reading.power_w),
                     previous_command_w=delivered,
                     battery_max_charge_w=max_charge,
-                    phase_import_limit_w=float(
-                        ctl.config_entry.data.get("tempo_phase_import_limit_w", 2500)
-                    ),
+                    phase_import_limit_w=phase_import_limit,
                     grid_remaining_headroom_w=remaining,
                     max_step_w=channel.max_step_w,
                 )

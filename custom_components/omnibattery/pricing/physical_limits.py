@@ -13,6 +13,7 @@ from ..const import (
     PHASE_CONFIG, PHASE_NOMINAL_VOLTAGE_V, PHASE_BATTERY_POWER_FACTOR,
 )
 from ..control.phase_meter_fallback import select_phase_meter
+from ..control.grid_charge_limits import phase_grid_import_limit_w
 
 
 def _finite(value, default=None):
@@ -188,7 +189,10 @@ def planning_charge_profile(controller, coordinators, *, now=None, slots=()):
         name = getattr(battery, "name", None)
         channel = channels.get(name)
         if channel is not None:
-            ceiling = max(0.0, _finite(data.get("tempo_phase_import_limit_w", 2500), 0.0))
+            # Battery power and total grid import are separate constraints.
+            # The legacy Tempo budget included house/EV demand in a small
+            # battery-sized ceiling and could erase a whole night's charge.
+            ceiling = phase_grid_import_limit_w(controller)
             # A configured fuse is an additional bound, not extra headroom.
             limiter = getattr(controller, "_phase_power_limiter", None)
             if getattr(limiter, "enabled", False):

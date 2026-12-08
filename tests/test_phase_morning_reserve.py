@@ -157,7 +157,7 @@ def test_six_am_has_no_active_quota_even_when_a_future_night_is_configured():
 def test_no_phase_charge_headroom_keeps_reserve_as_explicit_shortfall():
     now = datetime(2026, 11, 28, 2, tzinfo=PARIS)
     manager = _l2_manager()
-    manager._controller.config_entry.data["tempo_phase_import_limit_w"] = 0.0
+    manager._controller.max_contracted_power = 0.0
 
     result = manager._apply_time_slot_chronological_plan(_decision(now), now=now)
 

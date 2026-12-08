@@ -112,3 +112,52 @@ def test_red_night_does_not_require_tomorrow_afternoon_solar(adapter):
     result=adapter.build_snapshot(hass,entry,ctl,profile,now)["current_window"]
     assert result["reason"]=="tempo_red" and result["status"]!="unavailable"
     assert all(r["soc_target"]==100 for r in result["rows"])
+
+
+def _weekly_preview_with_ev(adapter, loads_w, *, global_cap=None):
+    """One actual remaining HC hour; phase demand includes the EV."""
+    now = datetime(2026, 11, 16, 5, tzinfo=PARIS)
+    hass, entry, ctl, profile = fixture(now)
+    ctl.max_contracted_power = 30000
+    ctl.weekly_full_charge_enabled = True
+    ctl._force_full_charge = True
+    entry.data["tempo_phase_import_limit_w"] = 3000  # retired import budget
+    total_w = sum(loads_w)
+    ctl._consumption_tracker.forecast_consumption_for_date = lambda _day: NS(
+        intervals_by_date={}, intervals_kwh=[total_w / 4000] * 96, mature=True,
+    )
+    shares = tuple(load / total_w for load in loads_w) if total_w else (1 / 3,) * 3
+    profile.shares = lambda _at: (shares, "phase_profile")
+    if global_cap is not None:
+        ctl.capacity_protection_enabled = True
+        ctl.capacity_protection_limit = global_cap
+    before = deepcopy(entry.data)
+    result = adapter.build_snapshot(hass, entry, ctl, profile, now)["current_window"]
+    assert entry.data == before
+    assert result["reason"] == "weekly_full"
+    assert result["status"] != "unavailable", result
+    return result
+
+
+@pytest.mark.parametrize("loads,expected_charge", [
+    ((3000, 3000, 3000), (3.0, 3.0, 3.0)),
+    ((7000, 7000, 7000), (3.0, 3.0, 3.0)),
+    ((8000, 2000, 0), (2.0, 3.0, 3.0)),
+    ((9500, 0, 0), (0.5, 3.0, 3.0)),
+    ((10000, 5000, 5000), (0.0, 3.0, 3.0)),
+    ((9000, 9000, 9000), (1.0, 1.0, 1.0)),
+])
+def test_weekly_preview_uses_3kw_battery_and_10kw_phase_envelopes(adapter, loads, expected_charge):
+    result = _weekly_preview_with_ev(adapter, loads)
+    # One remaining hour: AC kWh equal average charging kW.
+    charge = [row["grid_charge_kwh"] for row in result["rows"]]
+    assert charge == pytest.approx(expected_charge)
+    assert all(load / 1000 + battery <= 10 for load, battery in zip(loads, charge))
+    assert sum(loads) / 1000 + result["grid_charge_kwh"] <= 30
+
+
+def test_preview_preserves_a_lower_global_limit_without_dividing_it_by_three(adapter):
+    result = _weekly_preview_with_ev(adapter, (4000, 1000, 1000), global_cap=9000)
+    charge = [row["grid_charge_kwh"] for row in result["rows"]]
+    assert charge == pytest.approx([1.0, 1.0, 1.0])
+    assert 6 + result["grid_charge_kwh"] == 9
