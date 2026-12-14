@@ -1315,6 +1315,7 @@ class ChargeDischargeController:
             "adjusted_target": None,
         }
         self._capacity_protection_force_idle = False
+        self._reserve_blocks_discharge = False
 
         # Tempo priority is opt-in. It reuses the existing predictive charging
         # regulator and its meter/phase/battery protection, never direct writes.
@@ -5696,10 +5697,45 @@ class ChargeDischargeController:
             eligible.append(coordinator)
         return eligible
 
+    def _capacity_protection_still_discharging(self) -> bool:
+        """Whether an automatic fleet battery still needs its reserve stop.
+
+        The last accepted command is not evidence that the hardware is idle
+        (#1030). Phase-owned batteries have their own local reserve and retry
+        path; their telemetry must not trigger a stop of the other phases.
+        """
+        runtime = getattr(self, "_phase_runtime", None)
+        phase_names = runtime.active_batteries if runtime is not None else ()
+        for coordinator in self.coordinators:
+            measured = ChargeDischargeController._coordinator_delivered_power(coordinator)
+            if (
+                measured is None
+                or not math.isfinite(measured)
+                or measured > -IDLE_RUNAWAY_POWER_W
+            ):
+                continue
+            if (
+                getattr(coordinator, "name", None) in phase_names
+                or not getattr(coordinator, "is_available", True)
+                or getattr(coordinator, "rs485_user_disabled", False)
+                or ChargeDischargeController._is_battery_manual_owned(coordinator)
+                or any(coordinator is owned for owned in getattr(self, "_manual_slot_owned", ()))
+                or (
+                    _backup_switch_enabled((coordinator.data or {}).get("backup_function"))
+                    and self._is_backup_function_active(coordinator)
+                )
+            ):
+                continue
+            return True
+        return False
+
     def _apply_capacity_protection(
         self, sensor_actual: float, active_target: float
     ) -> tuple[float, float]:
         """Apply peak-shaving override and return the effective target and sensor value."""
+        # Re-evaluate the plain discharge clamp every cycle, including disable
+        # and release. A previous hold must never latch after SOC recovers.
+        self._reserve_blocks_discharge = False
         if not self.capacity_protection_enabled:
             self.remove_setpoint_override("capacity_protection")
             self._capacity_protection_active = False
@@ -5748,6 +5784,12 @@ class ChargeDischargeController:
         self._capacity_protection_status["excluded_peak_excess"] = 0
 
         if avg_soc < self.capacity_protection_soc_threshold:
+            # A stale charge reading can make a short import look like solar
+            # still covers the home. Keep the charge side live, but do not let
+            # that classification start a discharge below the reserve (#1030).
+            self._reserve_blocks_discharge = (
+                estimated_house_load <= self.capacity_protection_limit
+            )
             # Estimate house consumption: grid reading minus what the battery is currently doing
             # sensor_actual = grid power (positive=import), previous_power > 0 = charging, < 0 = discharging
             # Add back excluded-device adjustment so capacity protection sees the REAL grid load
@@ -5791,7 +5833,10 @@ class ChargeDischargeController:
                     sensor_actual += self._excluded_included_adjustment
                 self.set_setpoint_override("capacity_protection", sensor_actual, priority=10)
                 active_target = self.compute_active_target()
-                if self.previous_power != 0:
+                if (
+                    self.previous_power != 0
+                    or self._capacity_protection_still_discharging()
+                ):
                     self._capacity_protection_force_idle = True
                 _LOGGER.info(
                     "Capacity Protection ACTIVE: SOC=%.1f%% < %d%%, house_load=%.0fW <= limit=%dW -> idle (target=%.0fW)",
@@ -6033,7 +6078,14 @@ class ChargeDischargeController:
             if c.data and not ChargeDischargeController._is_battery_manual_owned(c)
         ]
         if not coordinators_with_data:
-            _LOGGER.error("No battery coordinators with valid data for predictive charging evaluation")
+            # A manual/calibrating battery is deliberately outside our pool;
+            # keep errors for genuinely missing automatic battery data (#1031).
+            commandable = not self.coordinators or any(
+                not ChargeDischargeController._is_battery_manual_owned(c)
+                for c in self.coordinators
+            )
+            if commandable:
+                _LOGGER.error("No battery coordinators with valid data for predictive charging evaluation")
             return {
                 "should_charge": False,
                 "solar_forecast_kwh": None,
@@ -6046,7 +6098,7 @@ class ChargeDischargeController:
                 "total_available_kwh": 0,
                 "energy_deficit_kwh": 0,
                 "days_in_history": 0,
-                "reason": "No battery data available"
+                "reason": "No battery data available" if commandable else "no_controllable_battery"
             }
 
         # === STEP 3: Calculate Energy Balance ===
@@ -10912,8 +10964,11 @@ class ChargeDischargeController:
         # ramps the command rail-to-rail on sensors slower than the watchdog (~30s).
         stale_safety_recalc = False
         capacity_protection_must_recheck = (
-            self.previous_power < 0
-            and self._is_capacity_protection_soc_limited()
+            self._is_capacity_protection_soc_limited()
+            and (
+                self.previous_power < 0
+                or ChargeDischargeController._capacity_protection_still_discharging(self)
+            )
         )
         sensor_age_s = (
             self._sensor_age_seconds(sensor_report_time, now)
@@ -11118,6 +11173,8 @@ class ChargeDischargeController:
             self.previous_sensor = sensor_actual
             # Initial power counteracts the difference from target grid power
             self.previous_power = -(sensor_actual - active_target)
+            if self.previous_power < 0 and getattr(self, "_reserve_blocks_discharge", False):
+                self.previous_power = 0
             self.derivative_filtered = 0.0  # drop any derivative carried across a mode change
             self.first_execution = False
 
@@ -11335,6 +11392,10 @@ class ChargeDischargeController:
             new_power, error, stale_recalc=stale_safety_recalc
         )
 
+        # This is a clamp, not an operation blocker: the PD error must keep
+        # tracking while the reserve holds so a later surplus can still charge.
+        if new_power < 0 and getattr(self, "_reserve_blocks_discharge", False):
+            new_power = 0
 
         # Determine if charging or discharging (before applying restrictions)
         is_charging = new_power > 0

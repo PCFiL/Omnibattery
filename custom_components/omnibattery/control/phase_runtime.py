@@ -593,7 +593,9 @@ class PhaseRuntime:
         ctl = self.controller
         try:
             override = getattr(ctl, "_capacity_protection_overrides_curtailment", None)
-            if callable(override) and override():
+            capacity_action = getattr(ctl, "_capacity_protection_status", {}).get("action")
+            if (callable(override) and override()
+                    and capacity_action not in {"conserving", "charging"}):
                 return True
             if getattr(ctl, "_predictive_demand_state", None) in {
                 "peak_shaving", "emergency_discharge",
@@ -653,6 +655,139 @@ class PhaseRuntime:
             # An uncertain safety envelope must not impose a new stop on the
             # protection/regulation path. It never authorizes extra charging.
             return True
+
+    def _capacity_reserve_limit(self, channel, battery, phase_grid_w, maximum):
+        """Keep this battery's SOC reserve without stopping protective discharge.
+
+        The upstream reserve uses fleet SOC and a global stop. Independent PD
+        instead gates this battery's discharge only. Local contract/current
+        excess may still be covered; a global peak must never become another
+        phase's PD error. Preserve an existing discharge when stopping it would
+        exhaust aggregate headroom, without allocating a new global shave.
+        """
+        ctl = self.controller
+        if not getattr(ctl, "capacity_protection_enabled", False):
+            return maximum, False, False, None
+        try:
+            soc = float((battery.data or {}).get("battery_soc"))
+            threshold = float(ctl.capacity_protection_soc_threshold)
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return maximum, False, False, None
+        if not (isfinite(soc) and isfinite(threshold) and soc < threshold):
+            return maximum, False, False, None
+
+        prior = self.manager.planner.states[channel.battery_key]
+        release_w = max(0.0, -prior.last_command_w)
+        delivered = getattr(ctl, "_coordinator_delivered_power", None)
+        measured = delivered(battery) if callable(delivered) else None
+        if measured is None:
+            measured = (battery.data or {}).get(DELIVERED_AC_POWER_KEY)
+        try:
+            measured = float(measured)
+            if not isfinite(measured):
+                measured = None
+        except (TypeError, ValueError, OverflowError):
+            measured = None
+        possible_release_w = max(release_w, -measured if measured is not None else 0.0)
+        times = getattr(battery, "_key_update_times", None)
+        if times is not None:
+            from homeassistant.util import dt as dt_util
+            data = battery.data or {}
+            key = (
+                "ac_power" if data.get("ac_power") is not None
+                else DELIVERED_AC_POWER_KEY if data.get(DELIVERED_AC_POWER_KEY) is not None
+                else "battery_power"
+            )
+            sampled_at = times.get(key)
+            attempt = self._grid_charge_attempts.get(channel.phase)
+            if (sampled_at is None
+                    or not 0 <= (dt_util.utcnow() - sampled_at).total_seconds() <= 15
+                    or (attempt is not None and sampled_at < attempt.at)):
+                # Old delivery may still justify repeating a stop, but cannot
+                # authorize a new protective discharge beyond the current order.
+                measured = None
+        if measured is not None:
+            release_w = max(release_w, -measured)
+        uncertain_release = possible_release_w > release_w
+
+        # A zero command raises import by the existing discharge. Reconstruct
+        # that release conservatively; a delayed charge sample cannot authorize
+        # a discharge simply by making the estimated home load look negative.
+        from .grid_charge_limits import phase_grid_import_limit_w
+        margin = max(50.0, channel.deadband_w)
+        phase_limit = phase_grid_import_limit_w(ctl)
+        required = (
+            max(0.0, phase_grid_w + release_w - phase_limit + margin)
+            if phase_limit > 0 else release_w
+        )
+        wait_for_ac = uncertain_release and (
+            phase_limit <= 0 or phase_grid_w + possible_release_w >= phase_limit - margin
+        )
+
+        # Current protection may be tighter than the contractual watts. Missing
+        # safety data must not impose a new stop on a discharge already running.
+        limiter = getattr(ctl, "_phase_power_limiter", None)
+        if limiter is not None and getattr(limiter, "enabled", False):
+            physical_phase = limiter._battery_phase(battery)
+            if physical_phase is not None:
+                snapshot = limiter.phase_snapshot(physical_phase)
+                if snapshot.get("reason") != "not_configured":
+                    try:
+                        from ..const import PHASE_BATTERY_POWER_FACTOR, PHASE_NOMINAL_VOLTAGE_V
+                        watts_per_amp = PHASE_NOMINAL_VOLTAGE_V * PHASE_BATTERY_POWER_FACTOR
+                        reading_a = float(snapshot["reading_a"])
+                        limit_a = float(snapshot["limit_a"])
+                        if snapshot.get("degraded") or not (
+                            isfinite(reading_a) and isfinite(limit_a) and limit_a > 0
+                        ):
+                            raise ValueError("Uncertain phase current envelope")
+                        required = max(
+                            required,
+                            release_w + (reading_a - limit_a) * watts_per_amp + margin,
+                        )
+                        wait_for_ac |= uncertain_release and (
+                            possible_release_w + (reading_a - limit_a) * watts_per_amp + margin > 0
+                        )
+                    except (KeyError, TypeError, ValueError, OverflowError):
+                        required = max(required, release_w)
+                        wait_for_ac |= uncertain_release
+
+        if possible_release_w > 0:
+            # Only keep discharge already needed by the aggregate envelope.
+            # Earlier reductions in this same pass reserve their import rise,
+            # so the following phases cannot spend the same headroom twice.
+            try:
+                state = ctl.hass.states.get(ctl.consumption_sensor)
+                grid = ctl._apply_meter_transform(state)
+                report = (getattr(state, "last_reported", None)
+                          or getattr(state, "last_updated", None))
+                limit = float(ctl._predictive_charge_ceiling())
+                if (grid is None or not isfinite(float(grid)) or report is None
+                        or not ctl._sensor_is_within_stale_tolerance(report)
+                        or not isfinite(limit) or limit <= 0):
+                    raise ValueError("Uncertain aggregate envelope")
+                pending = max(
+                    0.0,
+                    getattr(self, "_tempo_reserved_increment_w", 0.0)
+                    - self._grid_charge_pending_w.get(channel.phase, 0.0),
+                )
+                global_required = min(
+                    release_w, max(0.0, float(grid) + release_w + pending - limit + margin),
+                )
+                required = max(required, global_required)
+                wait_for_ac |= uncertain_release and (
+                    float(grid) + possible_release_w + pending >= limit - margin
+                )
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                required = max(required, release_w)
+                wait_for_ac |= uncertain_release
+
+        # An old discharge may still be physically running after a zero ACK.
+        # If stopping it might overload a meter, wait for real AC feedback:
+        # neither re-start a discharge from stale data nor repeat that stop.
+        # Absolute discharge ceilings/blockers retain their stop priority.
+        wait_for_ac &= maximum > 0 and max(0.0, -prior.last_command_w) <= maximum
+        return min(maximum, max(0.0, required)), True, wait_for_ac, measured
 
     @property
     def predictive_soc_hold_status(self):
@@ -809,6 +944,13 @@ class PhaseRuntime:
                 max_charge = 0
             if ctl.get_discharge_blockers(battery):
                 max_discharge = 0
+            max_discharge, capacity_reserve, reserve_feedback_pending, reserve_ac = self._capacity_reserve_limit(
+                channel, battery, selected.reading.power_w, max_discharge,
+            )
+            if (reserve_feedback_pending
+                    and self.manager.planner.states[channel.battery_key].last_command_w <= max_charge):
+                self.safety_status[phase] = "capacity_reserve_waiting_ac_feedback"
+                continue
             holding_reserve = False
             if self._predictive_soc_hold is not None:
                 allowed = self._predictive_soc_hold.discharge_limit(
@@ -824,7 +966,39 @@ class PhaseRuntime:
             # or forced-grid-charge pacing can retain an obsolete setpoint.
             prior = self.manager.planner.states[channel.battery_key]
             old_command = prior.last_command_w
+            if capacity_reserve and max_discharge == 0:
+                delivered = getattr(ctl, "_coordinator_delivered_power", None)
+                measured = delivered(battery) if callable(delivered) else None
+                if measured is None:
+                    measured = (battery.data or {}).get(DELIVERED_AC_POWER_KEY)
+                from ..const import IDLE_RUNAWAY_POWER_W
+                try:
+                    still_discharging = (
+                        measured is not None and isfinite(float(measured))
+                        and float(measured) <= -IDLE_RUNAWAY_POWER_W
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    still_discharging = False
+                if still_discharging:
+                    # A zero ACK is not physical idle. Retry every STOP_RETRY_S
+                    # while the battery still discharges, even in deadband and
+                    # even when the planner already remembers 0 W (#1030).
+                    self._stop_confirmed.discard(phase)
+                    self._last_stop_ack.pop(phase, None)
+                    prior.pending_error = selected.reading.power_w - channel.target_w
+                    ok = await self._force_zero(channel, battery, now=now)
+                    self.safety_status[phase] = (
+                        "capacity_reserve_stop_command_accepted" if ok
+                        else "capacity_reserve_stop_unconfirmed"
+                    )
+                    continue
             limited = max(-max_discharge, min(max_charge, old_command))
+            if (capacity_reserve and reserve_ac is not None and max_discharge > 0
+                    and reserve_ac < -max_discharge and limited > -max_discharge):
+                # The zero ACK may have missed a still-running discharge. Once
+                # fresh AC confirms it, reduce from the measured power to the
+                # safe reserve limit, not from a fictional zero PD baseline.
+                limited = -max_discharge
             if limited != old_command:
                 if limited == 0:
                     ok = await self._force_zero(channel, battery, now=now)
@@ -839,7 +1013,8 @@ class PhaseRuntime:
                 # increase even on an uncertain ACK; never credit an unmeasured
                 # charge reduction as spare headroom for the following phases.
                 self.safety_status[phase] = (
-                    "predictive_reserve_stop_command_accepted" if ok and holding_reserve
+                    "capacity_reserve_command_accepted" if ok and capacity_reserve
+                    else "predictive_reserve_stop_command_accepted" if ok and holding_reserve
                     else "power_limit_command_accepted" if ok
                     else "power_limit_command_unconfirmed"
                 )
@@ -1056,6 +1231,13 @@ class PhaseRuntime:
                 self.safety_status[phase] = f"{previous_owner}_released"
                 continue
 
+            if (capacity_reserve and max_discharge == 0 and prior.last_command_w == 0
+                    and selected.reading.power_w >= channel.target_w):
+                # The discharge is clamped at rest. Absorb the measured error
+                # before computing D so an old falling import cannot invent a
+                # grid charge while the reserve is being held.
+                prior.previous_error = selected.reading.power_w - channel.target_w
+                prior.pending_error = None
             proposed = self.manager.plan(
                 phase, selected.reading,
                 max_charge_w=max_charge,
@@ -1063,8 +1245,16 @@ class PhaseRuntime:
                 now=now,
             )
             if proposed is None:
+                if capacity_reserve and max_discharge == 0 and prior.last_command_w == 0:
+                    # plan() has no changed command to ACK at the clamp. Track
+                    # the local error anyway, without faking a command timestamp
+                    # or freezing the derivative until the next solar surplus.
+                    prior.previous_error = selected.reading.power_w - channel.target_w
+                    prior.pending_error = None
                 self.safety_status[phase] = (
-                    "predictive_reserve_held_until_06" if holding_reserve else "normal_no_change"
+                    "capacity_reserve_held" if capacity_reserve and max_discharge == 0
+                    else "predictive_reserve_held_until_06" if holding_reserve
+                    else "normal_no_change"
                 )
                 continue
             attempt = self._grid_charge_attempts.get(phase)

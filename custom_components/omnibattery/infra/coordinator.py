@@ -488,6 +488,10 @@ class MarstekVenusDataUpdateCoordinator(DataUpdateCoordinator):
         # Per key, not per group: a group is stamped when any one of its keys is
         # stored, so it cannot tell which values a partial read refreshed.
         self._key_update_times = {}
+        # A poll yields between groups. Track writes per key so the final
+        # merge cannot restore a value read before a newer command (#1030).
+        self._write_seq = 0
+        self._written_seq = {}
         self._critical_group_failures = {}
         self._refresh_count = 0
         self._refresh_times: deque[float] = deque(maxlen=256)
@@ -1359,6 +1363,7 @@ class MarstekVenusDataUpdateCoordinator(DataUpdateCoordinator):
 
         now = utcnow()
         updated_data = {}
+        read_seqs = {}
         # Per-key read times for readings_from_same_poll(), published together
         # with updated_data: the loop below yields between groups, so a check
         # made mid-poll must not see a fresh time next to the previous value.
@@ -1523,6 +1528,10 @@ class MarstekVenusDataUpdateCoordinator(DataUpdateCoordinator):
                     # a block read where the keys cover a contiguous span) and
                     # returns raw decoded values; failed/unknown keys are omitted.
                     snapshot = await self.driver.read_telemetry(fetch_keys)
+                    # Capture under the same lock as the read and command.
+                    read_seqs.update(
+                        dict.fromkeys(snapshot or (), getattr(self, "_write_seq", 0))
+                    )
                 sync_definitions = getattr(self, "_sync_driver_definitions", None)
                 if sync_definitions is not None:
                     sync_definitions()
@@ -1665,7 +1674,14 @@ class MarstekVenusDataUpdateCoordinator(DataUpdateCoordinator):
         if self.data is None:
             self.data = {}
 
-        # Update the coordinator's data
+        # Keep a newer command echo when this pass read the old setpoints
+        # before yielding to the writer. A read after the write still wins.
+        written = getattr(self, "_written_seq", {})
+        for key in [k for k in updated_data if written.get(k, 0) > read_seqs.get(k, 0)]:
+            del updated_data[key]
+            updated_times.pop(key, None)
+
+        # Update the coordinator's data and the matching telemetry timestamps.
         self.data.update(updated_data)
         self._key_update_times.update(updated_times)
 
@@ -1939,8 +1955,21 @@ class MarstekVenusDataUpdateCoordinator(DataUpdateCoordinator):
             if result.ok and result.failure_reason is None:
                 # Clean write (write-only) or clean write+readback: merge the
                 # telemetry echo and mark the connection healthy.
+                # Empty/absent data is the setup sentinel for no telemetry;
+                # a partial command echo must not make that battery eligible.
                 if result.applied and self.data:
                     self.data.update(result.applied)
+                    seq = self._write_seq = getattr(self, "_write_seq", 0) + 1
+                    self._written_seq = {
+                        **getattr(self, "_written_seq", {}),
+                        **dict.fromkeys(result.applied, seq),
+                    }
+                    # An echo is not a poll measurement. Invalidate its old
+                    # timestamps as well, so paired AC/DC samples cannot mix
+                    # a commanded value with an earlier measured value.
+                    times = getattr(self, "_key_update_times", {})
+                    for key in result.applied:
+                        times.pop(key, None)
                 self._consecutive_failures = 0
                 self._is_connected = True
                 self._last_write_failure_reason = None

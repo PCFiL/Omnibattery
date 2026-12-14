@@ -1,6 +1,7 @@
 """Calculated sensors for the Omnibattery integration."""
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 from datetime import date
@@ -36,6 +37,10 @@ _MPPT_ZERO_W = 10.0
 # Ignore samples where either plane is near idle: standby self-consumption and
 # zero-crossings carry no useful conversion information and would just add noise.
 _MIN_POWER_W = 20.0
+
+# Trust a conversion leg only after its smaller energy bucket reaches 1 kWh.
+# This keeps a mis-booked poll or restore rounding from dominating it (#1020).
+_MIN_LEG_KWH = 1.0
 
 
 async def async_setup_entry(
@@ -106,16 +111,17 @@ class MarstekVenusEfficiencySensor(CoordinatorEntity, RestoreEntity, SensorEntit
         coordinator.efficiency_sensor = self
 
     def _leg_efficiencies(self):
-        """Return (charge_eff, discharge_eff) or (None, None) if not yet sampled."""
-        charge_eff = (
-            self._charge_dc_kwh / self._charge_ac_kwh
-            if self._charge_ac_kwh > 0 else None
+        """Return (charge_eff, discharge_eff); a leg is None until trustworthy."""
+        def leg(out_kwh, in_kwh):
+            if not math.isfinite(out_kwh) or not math.isfinite(in_kwh):
+                return None
+            # Enough energy, and no more out of conversion than went in (#1020).
+            return out_kwh / in_kwh if _MIN_LEG_KWH <= out_kwh <= in_kwh else None
+
+        return (
+            leg(self._charge_dc_kwh, self._charge_ac_kwh),
+            leg(self._discharge_ac_kwh, self._discharge_dc_kwh),
         )
-        discharge_eff = (
-            self._discharge_ac_kwh / self._discharge_dc_kwh
-            if self._discharge_dc_kwh > 0 else None
-        )
-        return charge_eff, discharge_eff
 
     @property
     def native_value(self):
@@ -133,7 +139,7 @@ class MarstekVenusEfficiencySensor(CoordinatorEntity, RestoreEntity, SensorEntit
                 return None
             charge_eff = charge_eff if charge_eff is not None else discharge_eff
             discharge_eff = discharge_eff if discharge_eff is not None else charge_eff
-            return round(min(charge_eff * discharge_eff * 100, 100.0), 2)
+            return round(charge_eff * discharge_eff * 100, 2)
 
         if self.coordinator.data is None:
             return None
@@ -448,7 +454,9 @@ class _CumulativeDailyEnergyData(ExtraStoredData):
         except (KeyError, TypeError, ValueError):
             return None
 
-    def update(self, total: float, today: str) -> None:
+    def update(
+        self, total: float, today: str, max_step_kwh: float | None = None
+    ) -> None:
         """Accumulate a lifetime-counter sample into the current local day."""
         if today != self.reset_date:
             # The first sample after midnight becomes the new baseline. During
@@ -465,9 +473,10 @@ class _CumulativeDailyEnergyData(ExtraStoredData):
 
         delta = total - self.last_total
         self.last_total = total
-        if delta >= 0:
+        if delta >= 0 and (max_step_kwh is None or delta <= max_step_kwh):
             self.kwh += delta
-        # A negative delta means the lifetime counter reset or wrapped. Preserve
+        # A negative delta means the lifetime counter reset or wrapped. A step
+        # above max_step_kwh is treated as a different source counter (#621). Preserve
         # today's accumulated value and use the new reading as the next baseline.
 
 
@@ -638,9 +647,23 @@ class CumulativeDailyEnergySensor(CoordinatorEntity, RestoreEntity, SensorEntity
             total = float(raw_total)
         except (TypeError, ValueError):
             return
-        if total < 0:
+        if not math.isfinite(total) or total < 0:
             return
-        self._energy_data.update(total, dt_util.now().date().isoformat())
+        # #621: switching a source from daily to lifetime energy must not book
+        # their difference as today's energy. A step above twice the capacity
+        # rebases the counter. This also drops legitimate gaps above two full
+        # cycles during same-day HA downtime; source identity is not tracked.
+        try:
+            max_step_kwh = 2.0 * float(data.get("battery_total_energy"))
+        except (TypeError, ValueError):
+            max_step_kwh = None
+        if max_step_kwh is not None and (
+            not math.isfinite(max_step_kwh) or max_step_kwh <= 0
+        ):
+            max_step_kwh = None
+        self._energy_data.update(
+            total, dt_util.now().date().isoformat(), max_step_kwh
+        )
 
     def _publish_daily(self) -> None:
         """Make the derived key available to system aggregates and the panel."""

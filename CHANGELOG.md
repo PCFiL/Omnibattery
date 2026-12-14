@@ -1,5 +1,35 @@
 # Changelog
 
+## [1.6.14] - 2026-12-14
+
+### Command ordering, phase SOC reserves and energy statistics
+
+- **Poll/write ordering (#1030):** retain a newer power-command echo when a
+  poll in flight still holds older values. Later reads remain authoritative.
+  Discard matching old read timestamps and invalidate echoed keys so measured
+  AC/DC pairs cannot silently contain a commanded value.
+- **SOC conservation (#1030):** clamp discharge from the first control cycle
+  while allowing solar charge. Reassert idle when discharge continues despite
+  the last zero command. Adapt conservation to each independent phase and
+  retain protective discharge, ownership and contractual import limits.
+- **Predictive manual ownership (#1031):** distinguish an intentionally manual
+  or calibrating fleet from missing automatic battery telemetry. Real missing
+  data continues to produce an error.
+- **Conversion efficiency (#1020):** require at least 1 kWh and a ratio at
+  most 100% before using an AC/DC conversion leg. Ignore non-finite samples.
+- **Daily energy (#621):** rebase a source counter after a jump strictly above
+  twice the battery capacity, retaining today's energy and the new baseline
+  across a restart. This amplitude heuristic also ignores a genuine gap above
+  two cycles during same-day HA downtime. Unknown capacity retains the previous
+  accumulation behaviour; invalid totals do not replace a valid baseline.
+
+The four approved lots are adapted from upstream 2.0.1 onto the existing fork.
+Independent L1/L2/L3 PD, Tempo/AROME, off-peak windows, weekly maintenance,
+manual control, absolute EV pause and the 1.6.13 battery/grid power separation
+are retained. The HACS layout, dependencies, entity IDs and configuration
+schema **16** are unchanged. Test evidence and exact sources are in the
+[validation report](site-docs/backport-1.6.14-validation.md).
+
 ## [1.6.13] - 2026-12-08
 
 ### Separate battery charging power from house and EV grid import

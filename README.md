@@ -11,10 +11,10 @@
 - Hoymiles MS-A2 and HiBattery MQTT models
 
 > [!NOTE]
-> **PCFiL fork (v1.6.13):** This repository includes additional three-phase
+> **PCFiL fork (v1.6.14):** This repository includes additional three-phase
 > predictive charging, EDF Tempo, AROME forecasting and safety improvements
 > beyond the [original ffunes/Omnibattery project](https://github.com/ffunes/Omnibattery).
-> See [fork-specific behaviour](#pcfil-fork-three-phase-predictive-charging-v1613)
+> See [fork-specific behaviour](#pcfil-fork-three-phase-predictive-charging-v1614)
 > and the [changelog](CHANGELOG.md). Features documented on the original
 > project's website may differ from this fork.
 
@@ -61,7 +61,7 @@ Full documentation (configuration, features, entities, troubleshooting) is avail
 
 **[Upstream Omnibattery documentation](https://ffunes.github.io/Omnibattery/)** (general features).
 
-For this fork's additional features, see the [three-phase charging guide below](#pcfil-fork-three-phase-predictive-charging-v1613), [Tempo preview and phase recovery](docs/tempo-preview.md), [EDF Tempo](site-docs/features/edf-tempo.md), [AROME solar forecasts](site-docs/features/arome-solar-forecast.md), and [CHANGELOG.md](CHANGELOG.md).
+For this fork's additional features, see the [three-phase charging guide below](#pcfil-fork-three-phase-predictive-charging-v1614), [Tempo preview and phase recovery](docs/tempo-preview.md), [EDF Tempo](site-docs/features/edf-tempo.md), [AROME solar forecasts](site-docs/features/arome-solar-forecast.md), and [CHANGELOG.md](CHANGELOG.md).
 
 ## Requirements
 
@@ -138,7 +138,7 @@ If the old config entries were deleted from *Settings → Devices & Services* be
 
 After migration, system entities keep their old `marstek_venus_system_*` IDs. If you want to rename them, go to **Settings → Devices & Services → Omnibattery → ⋯ → Recreate entity IDs**. This renames them in-place with history preserved, but any automations, templates, or Energy dashboard entries that reference the old IDs must be updated manually.
 
-## PCFiL fork: three-phase predictive charging (v1.6.13)
+## PCFiL fork: three-phase predictive charging (v1.6.14)
 
 The PCFiL fork keeps the original battery integrations and PD regulation while
 adding EDF Tempo-aware, per-phase **Time Slot** charging. The scenario is three
@@ -175,6 +175,29 @@ battery-sized budget, and it does not become a hidden second battery limit.
 The same calculation applies to weekly full charge, Tempo, predictive charging,
 low-SOC recovery and their planning/preview paths. See the
 [1.6.13 validation report](site-docs/fix-1.6.13-grid-charge-validation.md).
+
+### Selected 1.6.14 backports
+
+- **Command reliability (#1030):** a poll that read old setpoints before a
+  power command can no longer overwrite the newer command echo. A measurement
+  taken after the command still wins; command echoes do not count as fresh
+  paired telemetry. The ordering is independent for each battery.
+- **SOC reserves (#1030):** conservation blocks discharge while leaving solar
+  charging available. The phase runtime applies this decision to the local
+  battery, preserves protective discharge and retries an idle command while
+  measured discharge persists. Other phases keep their own control.
+- **Manual ownership (#1031):** deliberately manual or calibrating batteries
+  are no longer reported as missing predictive data. Missing data on an
+  automatic battery still raises the error.
+- **Energy statistics (#1020/#621):** dual-plane efficiency needs at least
+  1 kWh and a physically possible ratio for each conversion used. A lifetime
+  counter jump above twice the battery capacity rebases the daily counter
+  without adding a false spike. This heuristic can also discard a real gap
+  above two full cycles during same-day Home Assistant downtime.
+
+The update retains schema **16**, existing entity IDs, dependencies, HACS
+layout, Tempo/AROME, weekly charging windows and absolute EV pause. See the
+[1.6.14 validation and upstream sources](site-docs/backport-1.6.14-validation.md).
 
 ### Selected 1.6.12 backports
 
@@ -256,7 +279,7 @@ For the EDF Tempo setup, authorized grid-charging hours are **22:00–06:00
 Europe/Paris**, including the period across midnight. Charging is evaluated
 at the beginning of the permitted slot and blocked outside that window.
 
-| Situation | Behaviour in v1.6.13 |
+| Situation | Behaviour in v1.6.14 |
 | --- | --- |
 | Entering a configured HC window | Immediate evaluation with current SOC and forecasts |
 | Predictive grid charging **active** | Full re-evaluation after **30 minutes** |
@@ -375,6 +398,10 @@ No kWh value displayed in the preview is a direct battery power command.
 - **v1.6.13:** Separate battery charge power from house/EV demand: contractual
   grid allowance per phase, consistent planning/preview and protected SOC
   handovers under high phase load.
+
+- **v1.6.14:** Order poll reads against newer commands, protect SOC reserves
+  per phase, remove false manual-battery predictive errors and filter invalid
+  efficiency/counter changes without migrating the configuration schema.
 
 Zendure AC+ deep standby requires 15 minutes of confirmed idle telemetry,
 no off-grid output, no calibration, and (on MIX AC+) an explicitly disabled

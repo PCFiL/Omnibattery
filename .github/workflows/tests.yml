@@ -63,6 +63,13 @@ jobs:
               # Keep the targeted upstream adapters independently visible;
               # the complete unit suite above remains enabled.
               python -m pytest -ra --junitxml="$report" \
+                tests/test_poll_write_ordering_1614.py \
+                tests/test_predictive_manual_ownership_1614.py \
+                tests/test_capacity_reserve_backport.py \
+                tests/test_coordinator_critical_telemetry.py \
+                tests/test_efficiency_sensor.py \
+                tests/test_cumulative_daily_energy.py \
+                tests/test_backup_discharge_energy.py \
                 tests/test_comm_glitch_spell.py \
                 tests/test_non_responsive_tracker.py \
                 tests/test_set_battery_power_skip.py \
@@ -110,6 +117,7 @@ jobs:
               # dependency-free runner, but always run them here and in unit.
               # They simulate device I/O; no live installation is contacted.
               python -m pytest -v --junitxml="$report" \
+                tests/test_capacity_reserve_backport.py \
                 tests/test_phase_direction_transitions.py \
                 tests/test_phase_runtime.py \
                 tests/test_predictive_reserve_runtime.py \
