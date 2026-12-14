@@ -11,7 +11,7 @@ from typing import Any
 
 import voluptuous as vol
 
-from homeassistant.core import callback
+from homeassistant.core import callback, valid_entity_id
 from homeassistant.config_entries import ConfigFlow, OptionsFlow, ConfigEntry
 from homeassistant.const import (
     CONF_HOST,
@@ -115,6 +115,9 @@ from .const import (
     CONF_PREDICTIVE_CHARGING_MODE,
     CONF_PRICE_SENSOR,
     CONF_PRICE_INTEGRATION_TYPE,
+    CONF_SAVINGS_IMPORT_PRICE_SENSOR,
+    CONF_SAVINGS_EXPORT_PRICE_SENSOR,
+    CONF_SAVINGS_EXPORT_PRICE,
     CONF_EXPORT_PRICE_SENSOR,
     CONF_EXPORT_PRICE_INTEGRATION_TYPE,
     CONF_ZONNEPLAN_EXPORT_BONUS_ENABLED,
@@ -1426,7 +1429,12 @@ def _restore_submitted_values(data_schema: vol.Schema, user_input: dict[str, Any
             description["suggested_value"] = value
             restored_marker.description = description
         if not (
-            isinstance(validator, (EntitySelector, DeviceSelector))
+            (
+                isinstance(validator, (EntitySelector, DeviceSelector))
+                # This optional tariff must also remain clearable after an
+                # error; restoring it as a default would silently undo clear.
+                or marker.schema == CONF_SAVINGS_EXPORT_PRICE
+            )
             and isinstance(marker, vol.Optional)
         ):
             restored_marker.default = lambda value=value: value
@@ -4026,6 +4034,15 @@ class OptionsFlowHandler(OptionsFlow):
         """Merge config_data into existing entry data, save, and reload."""
         new_data = dict(self.config_entry.data)
         new_data.update(self.config_data)
+        # Optional accounting fields must be clearable. A missing form value is
+        # staged as None, then removed from the merged entry rather than restored.
+        for key in (
+            CONF_SAVINGS_IMPORT_PRICE_SENSOR,
+            CONF_SAVINGS_EXPORT_PRICE_SENSOR,
+            CONF_SAVINGS_EXPORT_PRICE,
+        ):
+            if key in self.config_data and self.config_data[key] is None:
+                new_data.pop(key, None)
         if not new_data.get(CONF_OFFGRID_POWER_SENSOR):
             new_data.pop(CONF_OFFGRID_POWER_SENSOR, None)
             new_data.pop(CONF_OFFGRID_METER_INVERTED, None)
@@ -4066,8 +4083,81 @@ class OptionsFlowHandler(OptionsFlow):
             "excluded_devices",
             "predictive_charging",
             "edf_tempo",
+            "cost_tracking",
         ]
         return self.async_show_menu(step_id="init", menu_options=menu_options)
+
+
+    async def async_step_cost_tracking(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Set optional accounting prices without changing control pricing."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            values: dict[str, Any] = {}
+            for key in (
+                CONF_SAVINGS_IMPORT_PRICE_SENSOR,
+                CONF_SAVINGS_EXPORT_PRICE_SENSOR,
+            ):
+                value = user_input.get(key)
+                if isinstance(value, str):
+                    value = value.strip() or None
+                if value is not None and (
+                    not isinstance(value, str)
+                    or not valid_entity_id(value)
+                    or not value.startswith("sensor.")
+                ):
+                    errors[key] = "savings_price_sensor_invalid"
+                values[key] = value
+
+            raw_price = user_input.get(CONF_SAVINGS_EXPORT_PRICE)
+            if isinstance(raw_price, str):
+                raw_price = raw_price.strip() or None
+            price = None
+            if raw_price is not None:
+                try:
+                    if isinstance(raw_price, bool):
+                        raise ValueError("A boolean is not a tariff")
+                    price = float(raw_price)
+                    if not math.isfinite(price):
+                        raise ValueError("The tariff must be finite")
+                except (TypeError, ValueError, OverflowError):
+                    errors[CONF_SAVINGS_EXPORT_PRICE] = "savings_export_price_invalid"
+            values[CONF_SAVINGS_EXPORT_PRICE] = price
+            if not errors:
+                self.config_data.update(values)
+                return await self._save_and_finish()
+
+        # suggested_value lets the frontend prefill saved prices while keeping
+        # every field optional and genuinely clearable, including an explicit 0.
+        form_values = user_input if user_input is not None else self.config_entry.data
+
+        def optional_field(key: str) -> vol.Optional:
+            value = form_values.get(key)
+            return vol.Optional(
+                key,
+                description={"suggested_value": value} if value is not None else {},
+            )
+
+        return self.async_show_form(
+            step_id="cost_tracking",
+            data_schema=vol.Schema(
+                {
+                    optional_field(CONF_SAVINGS_IMPORT_PRICE_SENSOR):
+                        EntitySelector(EntitySelectorConfig(domain="sensor")),
+                    optional_field(CONF_SAVINGS_EXPORT_PRICE_SENSOR):
+                        EntitySelector(EntitySelectorConfig(domain="sensor")),
+                    optional_field(CONF_SAVINGS_EXPORT_PRICE): NumberSelector(
+                        NumberSelectorConfig(
+                            mode=NumberSelectorMode.BOX,
+                            step="any",
+                            unit_of_measurement=f"{self.hass.config.currency}/kWh",
+                        )
+                    ),
+                }
+            ),
+            errors=errors,
+        )
 
 
     async def async_step_edf_tempo(

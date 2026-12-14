@@ -893,7 +893,8 @@
           "hourly_balance": "Hourly net balance",
           "pd_advanced": "PD controller (advanced)",
           "phase_pd": "Three-phase PD regulation (L1/L2/L3)",
-          "edf_tempo": "EDF Tempo — pre-red grid charging"
+          "edf_tempo": "EDF Tempo — pre-red grid charging",
+          "cost_tracking": "Energy costs and savings"
         }
       },
       "sensors": {
@@ -1596,6 +1597,15 @@
         "data": {
           "tempo_grid_charge_enabled": "Enable automatic Tempo grid charging"
         }
+      },
+      "cost_tracking": {
+        "title": "Energy costs and savings",
+        "description": "Read-only estimates, independent from charging control. Select your current import price sensor, including EDF/RTE Tempo in €/kWh. If empty, the existing predictive price source is used. Export uses its own sensor, or the optional fixed price in your Home Assistant currency per kWh. Enter 0 only for unpaid export. With no export tariff, intervals that need it are left unvalued. Clear a field to remove its previous value. Subscription fees are not included.",
+        "data": {
+          "savings_import_price_sensor": "Current import price sensor (optional)",
+          "savings_export_price_sensor": "Current export price sensor (optional)",
+          "savings_export_price": "Fixed export price (optional, Home Assistant currency/kWh)"
+        }
       }
     },
     "error": {
@@ -1653,7 +1663,9 @@
       "duplicate_fallback_sensor": "One backup sensor is assigned multiple times.",
       "sensor_reused_across_phases": "A power sensor is reused across phases.",
       "tempo_sources_missing": "EDF Tempo and RTE sensors are missing.",
-      "tempo_predictive_disabled": "Enable Omnibattery predictive charging first."
+      "tempo_predictive_disabled": "Enable Omnibattery predictive charging first.",
+      "savings_price_sensor_invalid": "Select a sensor entity or clear the field.",
+      "savings_export_price_invalid": "Enter a finite price, or clear the field."
     },
     "abort": {
       "phase_pd_disable_first": "Disable all phase PD controllers before changing the mapping.",
@@ -2668,6 +2680,30 @@
       },
       "input_limit": {
         "name": "Input Limit"
+      },
+      "system_daily_cost": {
+        "name": "Energy cost today"
+      },
+      "system_daily_cost_without_battery": {
+        "name": "Cost today without managed batteries"
+      },
+      "system_daily_savings": {
+        "name": "Battery savings today"
+      },
+      "system_total_savings": {
+        "name": "Battery savings since counting began"
+      },
+      "system_daily_cost_without_solar": {
+        "name": "Cost today without panels or managed batteries"
+      },
+      "system_daily_solar_savings": {
+        "name": "Solar savings today"
+      },
+      "system_total_solar_savings": {
+        "name": "Solar savings since counting began"
+      },
+      "system_savings_history": {
+        "name": "Battery savings this month"
       }
     },
     "binary_sensor": {

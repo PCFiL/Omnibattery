@@ -646,6 +646,37 @@ const DAILY_OPERATION_REASON_KEYS = {
   unsafe_temporal_shape: "temporalInvalid",
 };
 
+const OBSERVATION_I18N = {
+  en: {
+    costs: "Energy costs and savings", weekly: "Solar outlook for weekly charging",
+    cost: "Energy cost (counted periods)", without: "Without managed batteries", bare: "Without panels or managed batteries",
+    battery: "Battery savings", solar: "Solar savings", month: "Month", history: "Calendar months",
+    coverage: "Counted today", observationHours: "Hours: battery / solar", solarCoverage: "Solar comparison", since: "Counting since",
+    missing: "Prices or measurements are incomplete. Choose current import and export tariffs in Omnibattery options → Energy costs and savings.",
+    note: "Estimates for the observed periods, excluding subscription fees. Charging and energy kept for later can make today's savings negative. Unknown intervals are not valued.",
+    exportUnknown: "No export tariff: intervals requiring an export value are not counted.",
+    idle: "Solar outlook inactive", disabled: "Weekly charging disabled", noAutomatic: "No battery under automatic control", paused: "Weekly charging paused",
+    unknown: "Not enough data for a solar estimate", insufficient: "Solar energy is insufficient for this window",
+    estimate: "The global energy estimate is sufficient; availability on each phase is not established",
+    full: "Fresh measurements show 100% SOC", needed: "Energy still needed", net: "Estimated solar after household use",
+    window: "Configured window", phases: "Energy still needed per phase", global: "A global forecast does not guarantee every phase can reach 100%.",
+  },
+  fr: {
+    costs: "Coûts et économies d’énergie", weekly: "Solaire pour la charge hebdomadaire",
+    cost: "Coût d’énergie (périodes comptabilisées)", without: "Sans les batteries gérées", bare: "Sans panneaux ni batteries gérées",
+    battery: "Économies des batteries", solar: "Économies du solaire", month: "Mois", history: "Mois calendaires",
+    coverage: "Comptabilisé aujourd’hui", observationHours: "Heures : batteries / solaire", solarCoverage: "Comparaison solaire", since: "Suivi depuis le",
+    missing: "Prix ou mesures incomplets. Choisissez les tarifs d’achat et de vente actuels dans les options Omnibattery → Coûts et économies d’énergie.",
+    note: "Estimations sur les périodes observées, hors abonnement. La charge et l’énergie conservée pour plus tard peuvent rendre les économies du jour négatives. Les intervalles inconnus ne sont pas valorisés.",
+    exportUnknown: "Tarif de vente absent : les intervalles nécessitant une valorisation de l’export ne sont pas comptés.",
+    idle: "Diagnostic solaire inactif", disabled: "Charge hebdomadaire désactivée", noAutomatic: "Aucune batterie en contrôle automatique", paused: "Charge hebdomadaire en pause",
+    unknown: "Données insuffisantes pour une estimation solaire", insufficient: "Solaire insuffisant sur ce créneau",
+    estimate: "Bilan énergétique global suffisant ; disponibilité sur chaque phase non établie",
+    full: "SOC à 100 % mesurés récemment", needed: "Énergie encore nécessaire", net: "Solaire estimé après consommation de la maison",
+    window: "Créneau configuré", phases: "Énergie encore nécessaire par phase", global: "Une prévision globale ne garantit pas que chaque phase atteindra 100 %.",
+  },
+};
+
 const DAILY_OPERATION_REASON_I18N = {
   en: {
     profileNoData: "No data for the learned profile",
@@ -2597,6 +2628,7 @@ class MarstekVenusPanel extends HTMLElement {
         c.flow,
         wrap("charts-2x2", [c.daily, c.weekly, c.power, c.mini]),
       ]),
+      wrap("observations-grid", [c.savings, c.weeklyOutlook]),
       c.dailyOperation,
     ]);
   }
@@ -2619,8 +2651,135 @@ class MarstekVenusPanel extends HTMLElement {
       weekly: this._buildWeeklyCard(),
       power: this._buildPowerHistoryCard(),
       mini: this._buildMiniHistory(),
+      savings: this._buildObservationCard("savings"),
+      weeklyOutlook: this._buildObservationCard("weeklyOutlook"),
       dailyOperation: this._buildDailyOperationTimelineCard(),
     };
+  }
+
+  // Read-only observations. No services or control entities are written here.
+  _obsT(key) {
+    return (OBSERVATION_I18N[this._lang2()] || OBSERVATION_I18N.en)[key] || key;
+  }
+
+  _buildObservationCard(kind) {
+    const { card } = this._card(this._obsT(kind === "savings" ? "costs" : "weekly"),
+      kind === "savings" ? "mdi:piggy-bank-outline" : "mdi:weather-sunny");
+    card.classList.add("observation-card");
+    card.hidden = true;
+    const body = document.createElement("div");
+    body.className = "observation-body";
+    card.appendChild(body);
+    this._r[kind] = { card, body, signature: null };
+    return card;
+  }
+
+  _observationsModel() {
+    const byKey = this._index().byKey;
+    const state = key => this._stateFor(byKey, key);
+    const value = so => {
+      if (!so || so.state == null || String(so.state).trim() === "") return null;
+      const n = Number(so.state);
+      return Number.isFinite(n) ? n : null;
+    };
+    const savings = state("system_daily_savings");
+    const history = state("system_savings_history");
+    const weekly = state(K.weeklyFullCharge);
+    let outlook = weekly?.attributes?.solar_outlook || null;
+    if (outlook) {
+      const age = Date.now() - Date.parse(outlook.updated_at);
+      if (["unavailable", "unknown"].includes(String(weekly.state)) || !Number.isFinite(age) || age < -60000 || age > 120000) {
+        outlook = { state: "unknown", reason: "stale_diagnostic" };
+      }
+    }
+    return {
+      savings: savings ? {
+        paid: value(state("system_daily_cost")), without: value(state("system_daily_cost_without_battery")),
+        battery: value(savings), solar: value(state("system_daily_solar_savings")),
+        bare: value(state("system_daily_cost_without_solar")),
+        currency: savings.attributes?.unit_of_measurement || this._hass?.config?.currency || "EUR",
+        since: savings.attributes?.since || null, accounting: savings.attributes?.accounting || {},
+        months: Array.isArray(history?.attributes?.months) ? history.attributes.months : [],
+      } : null,
+      weekly: outlook,
+    };
+  }
+
+  _patchObservations() {
+    const model = this._observationsModel();
+    const text = (tag, content, cls) => {
+      const el = document.createElement(tag);
+      if (cls) el.className = cls;
+      el.textContent = content;
+      return el;
+    };
+    const number = n => typeof n === "number" && Number.isFinite(n);
+    const row = (body, label, value) => {
+      const el = document.createElement("div"); el.className = "observation-row";
+      el.appendChild(text("span", label)); el.appendChild(text("strong", value)); body.appendChild(el);
+    };
+    for (const [kind, data] of [["savings", model.savings], ["weeklyOutlook", model.weekly]]) {
+      const ref = this._r[kind]; if (!ref) continue;
+      ref.card.hidden = !data;
+      if (!data) continue;
+      const signature = JSON.stringify([this._lang(), data]);
+      if (signature === ref.signature) continue;
+      ref.signature = signature; ref.body.replaceChildren();
+      if (kind === "savings") {
+        const money = n => {
+          if (!number(n)) return "—";
+          try { return new Intl.NumberFormat(this._lang(), { style: "currency", currency: data.currency }).format(n); }
+          catch (_) { return `${this._nf(n, 2)} ${data.currency}`; }
+        };
+        row(ref.body, this._obsT("battery"), money(data.battery));
+        row(ref.body, this._obsT("cost"), money(data.paid));
+        row(ref.body, this._obsT("without"), money(data.without));
+        row(ref.body, this._obsT("solar"), money(data.solar));
+        row(ref.body, this._obsT("bare"), money(data.bare));
+        const a = data.accounting;
+        row(ref.body, this._obsT("coverage"), `${this._nf((a.covered_s || 0) / 3600, 2)} h`);
+        row(ref.body, this._obsT("solarCoverage"), `${this._nf((a.solar_covered_s || 0) / 3600, 2)} h`);
+        if (data.since) row(ref.body, this._obsT("since"), data.since);
+        if (!number(data.battery) || a.status !== "ok") ref.body.appendChild(text("p", this._obsT("missing"), "observation-note"));
+        if (a.export_valuation === "unknown") ref.body.appendChild(text("p", this._obsT("exportUnknown"), "observation-note"));
+        ref.body.appendChild(text("p", this._obsT("note"), "observation-note"));
+        if (data.months.length) {
+          const details = document.createElement("details"); details.appendChild(text("summary", this._obsT("history")));
+          const scroll = document.createElement("div"); scroll.className = "observation-table-scroll";
+          const table = document.createElement("table");
+          const head = document.createElement("tr");
+          for (const label of ["month", "cost", "without", "battery", "solar", "observationHours"]) head.appendChild(text("th", this._obsT(label)));
+          table.appendChild(head);
+          for (const item of data.months) {
+            const tr = document.createElement("tr");
+            tr.appendChild(text("td", String(item.month || "")));
+            for (const key of ["paid", "without", "battery", "solar"]) tr.appendChild(text("td", money(item[key])));
+            tr.appendChild(text("td", `${this._nf((item.coverage?.covered_s || 0) / 3600, 2)} h / ${this._nf((item.coverage?.solar_covered_s || 0) / 3600, 2)} h`));
+            table.appendChild(tr);
+          }
+          scroll.appendChild(table); details.appendChild(scroll); ref.body.appendChild(details);
+        }
+      } else {
+        const labels = { inactive: "idle", paused: "paused", unknown: "unknown", insufficient: "insufficient", estimate: "estimate", already_full: "full" };
+        const label = data.reason === "feature_disabled" ? "disabled" : data.reason === "no_automatic_battery" ? "noAutomatic" : labels[data.state] || "unknown";
+        ref.body.appendChild(text("p", this._obsT(label), "observation-verdict"));
+        const energy = n => number(n) ? `${this._nf(n, 2)} kWh` : "—";
+        row(ref.body, this._obsT("needed"), energy(data.energy_needed_kwh));
+        row(ref.body, this._obsT("net"), energy(data.net_solar_kwh));
+        if (data.window_start && data.window_end) {
+          const date = s => {
+            const d = new Date(s);
+            return Number.isFinite(d.getTime()) ? d.toLocaleString(this._lang(), this._dateTimeOptions({day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"})) : "—";
+          };
+          row(ref.body, this._obsT("window"), `${date(data.window_start)} → ${date(data.window_end)}`);
+        }
+        if (data.phases && Object.keys(data.phases).length) {
+          ref.body.appendChild(text("p", this._obsT("phases"), "observation-note"));
+          for (const [phase, info] of Object.entries(data.phases)) row(ref.body, phase, energy(info.energy_needed_kwh));
+          ref.body.appendChild(text("p", this._obsT("global"), "observation-note"));
+        }
+      }
+    }
   }
 
   // ----- Daily operation timeline ------------------------------------------
@@ -5216,6 +5375,7 @@ class MarstekVenusPanel extends HTMLElement {
   _patch(m) {
     const r = this._r;
     if (!r.flowSvg) return; // not on Resumen
+    this._patchObservations();
     const p = (kw) => {
       const f = this._fmtPower(Math.abs(kw * 1000));
       return f.v + (f.u ? " " + f.u : "");
@@ -8459,6 +8619,17 @@ class MarstekVenusPanel extends HTMLElement {
       .socbar { height: 8px; border-radius: 999px; background: var(--bg-2); overflow: hidden; }
       .socbar > span { display: block; height: 100%; border-radius: 999px; background: var(--battery); transition: width 0.8s cubic-bezier(.4,0,.2,1); }
       .daily-body { display: flex; flex-direction: column; gap: 10px; }
+      .observations-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 16px; }
+      .observation-card[hidden] { display: none !important; }
+      .observation-body { display: flex; flex-direction: column; gap: 10px; font-size: 13px; }
+      .observation-row { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
+      .observation-row strong { text-align: right; white-space: nowrap; }
+      .observation-note { color: var(--muted); line-height: 1.5; margin: 0; }
+      .observation-verdict { font-weight: 600; line-height: 1.5; margin: 0 0 4px; }
+      .observation-table-scroll { overflow-x: auto; margin-top: 12px; }
+      .observation-table-scroll table { width: 100%; border-collapse: collapse; }
+      .observation-table-scroll th, .observation-table-scroll td { padding: 8px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+      .observation-table-scroll th:first-child, .observation-table-scroll td:first-child { text-align: left; }
       .daily-row { display: flex; flex-direction: column; gap: 4px; }
       .daily-row-forecast { margin-top: 4px; padding-top: 10px; border-top: 1px solid var(--line); }
       .daily-row-forecast .socbar > span,

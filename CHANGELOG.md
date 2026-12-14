@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.6.15] - 2026-12-14
+
+### Weekly solar outlook and measured energy cost estimates
+
+- Add a read-only weekly solar outlook from dated forecasts, bounded by the
+  configured window and using fresh battery SOC. Publish per-phase deficits
+  while keeping a favourable global forecast distinct from local availability.
+- Add daily and calendar-month cost/savings estimates from the billing-meter
+  balance and actual battery AC power. Keep buy/export prices separate,
+  normalize price units, accept negative prices and report incomplete coverage.
+- Add independent accounting options for current import/export price sensors
+  and an optional fixed export price. EDF/RTE Tempo works through its actual
+  price sensor, including in Time Slot mode; no tariff is hard-coded.
+- Persist monetary totals across reloads/stops, split local midnight/month/DST
+  boundaries and leave unavailable periods unvalued. Ambiguous DC solar and
+  backup-port flows cannot be counted as battery savings.
+- Add Overview cards, English/French labels, monetary entities and calendar
+  history without changing existing IDs, schema 16, runtime dependencies or
+  the charging/PD priorities. New observations have their own CI selection.
+
+See the [setup guide, sources and validation](site-docs/backport-1.6.15-observations.md).
+
 ## [1.6.14] - 2026-12-14
 
 ### Command ordering, phase SOC reserves and energy statistics

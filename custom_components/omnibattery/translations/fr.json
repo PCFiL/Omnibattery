@@ -927,7 +927,8 @@
           "pd_advanced": "Contrôleur PD (avancé)",
           "hourly_balance": "Bilan horaire net",
           "phase_pd": "Régulation PD triphasée (L1/L2/L3)",
-          "edf_tempo": "EDF Tempo — charge avant jours rouges"
+          "edf_tempo": "EDF Tempo — charge avant jours rouges",
+          "cost_tracking": "Coûts et économies d’énergie"
         }
       },
       "sensors": {
@@ -1609,6 +1610,15 @@
         "data": {
           "tempo_grid_charge_enabled": "Autoriser la charge réseau automatique Tempo"
         }
+      },
+      "cost_tracking": {
+        "title": "Coûts et économies d’énergie",
+        "description": "Estimations sans action sur la charge. Sélectionnez le capteur du prix d’achat actuel, par exemple EDF/RTE Tempo en €/kWh. À défaut, la source de prix prédictive existante est utilisée. La vente utilise son propre capteur, ou le prix fixe facultatif en devise Home Assistant par kWh. Saisissez 0 uniquement pour une injection non rémunérée. Sans tarif de vente, les intervalles qui en ont besoin ne sont pas valorisés. Videz un champ pour effacer sa valeur précédente. L’abonnement n’est pas inclus.",
+        "data": {
+          "savings_import_price_sensor": "Capteur du prix d’achat actuel (facultatif)",
+          "savings_export_price_sensor": "Capteur du prix de vente actuel (facultatif)",
+          "savings_export_price": "Prix de vente fixe (facultatif, devise Home Assistant/kWh)"
+        }
       }
     },
     "error": {
@@ -1666,7 +1676,9 @@
       "duplicate_fallback_sensor": "Un capteur secondaire est affecté plusieurs fois.",
       "sensor_reused_across_phases": "Un capteur est utilisé sur plusieurs phases.",
       "tempo_sources_missing": "Les capteurs EDF Tempo et RTE sont introuvables.",
-      "tempo_predictive_disabled": "Activez d’abord la charge prédictive dans Omnibattery."
+      "tempo_predictive_disabled": "Activez d’abord la charge prédictive dans Omnibattery.",
+      "savings_price_sensor_invalid": "Sélectionnez une entité sensor ou videz le champ.",
+      "savings_export_price_invalid": "Saisissez un prix fini ou videz le champ."
     },
     "abort": {
       "phase_pd_disable_first": "Désactivez tous les contrôleurs PD de phase avant de modifier les affectations.",
@@ -2684,6 +2696,30 @@
       },
       "input_limit": {
         "name": "Limite d'Entrée"
+      },
+      "system_daily_cost": {
+        "name": "Coût de l'énergie aujourd'hui"
+      },
+      "system_daily_cost_without_battery": {
+        "name": "Coût aujourd'hui sans les batteries gérées"
+      },
+      "system_daily_savings": {
+        "name": "Économies des batteries aujourd'hui"
+      },
+      "system_total_savings": {
+        "name": "Économies des batteries depuis le début du suivi"
+      },
+      "system_daily_cost_without_solar": {
+        "name": "Coût aujourd'hui sans panneaux ni batteries gérées"
+      },
+      "system_daily_solar_savings": {
+        "name": "Économies du solaire aujourd'hui"
+      },
+      "system_total_solar_savings": {
+        "name": "Économies du solaire depuis le début du suivi"
+      },
+      "system_savings_history": {
+        "name": "Économies des batteries ce mois-ci"
       }
     },
     "binary_sensor": {

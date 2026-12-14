@@ -980,6 +980,12 @@ def pd_profile_from_params(data) -> str:
 CONF_PREDICTIVE_CHARGING_MODE = "predictive_charging_mode"
 CONF_PRICE_SENSOR = "price_sensor"
 CONF_PRICE_INTEGRATION_TYPE = "price_integration_type"
+# Accounting-only prices. They never alter charging, time slots, or EDF Tempo.
+# An absent import sensor falls back to the existing predictive price source;
+# export has no implicit zero tariff when both its sensor and fixed price are absent.
+CONF_SAVINGS_IMPORT_PRICE_SENSOR = "savings_import_price_sensor"
+CONF_SAVINGS_EXPORT_PRICE_SENSOR = "savings_export_price_sensor"
+CONF_SAVINGS_EXPORT_PRICE = "savings_export_price"
 CONF_MAX_PRICE_THRESHOLD = "max_price_threshold"
 # Discharge floor for the price hysteresis band (#408). Discharge is blocked
 # while price <= this value; unset → falls back to max_price_threshold so

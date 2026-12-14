@@ -11,10 +11,10 @@
 - Hoymiles MS-A2 and HiBattery MQTT models
 
 > [!NOTE]
-> **PCFiL fork (v1.6.14):** This repository includes additional three-phase
+> **PCFiL fork (v1.6.15):** This repository includes additional three-phase
 > predictive charging, EDF Tempo, AROME forecasting and safety improvements
 > beyond the [original ffunes/Omnibattery project](https://github.com/ffunes/Omnibattery).
-> See [fork-specific behaviour](#pcfil-fork-three-phase-predictive-charging-v1614)
+> See [fork-specific behaviour](#pcfil-fork-three-phase-predictive-charging-v1615)
 > and the [changelog](CHANGELOG.md). Features documented on the original
 > project's website may differ from this fork.
 
@@ -61,7 +61,7 @@ Full documentation (configuration, features, entities, troubleshooting) is avail
 
 **[Upstream Omnibattery documentation](https://ffunes.github.io/Omnibattery/)** (general features).
 
-For this fork's additional features, see the [three-phase charging guide below](#pcfil-fork-three-phase-predictive-charging-v1614), [Tempo preview and phase recovery](docs/tempo-preview.md), [EDF Tempo](site-docs/features/edf-tempo.md), [AROME solar forecasts](site-docs/features/arome-solar-forecast.md), and [CHANGELOG.md](CHANGELOG.md).
+For this fork's additional features, see the [three-phase charging guide below](#pcfil-fork-three-phase-predictive-charging-v1615), [Tempo preview and phase recovery](docs/tempo-preview.md), [EDF Tempo](site-docs/features/edf-tempo.md), [AROME solar forecasts](site-docs/features/arome-solar-forecast.md), and [CHANGELOG.md](CHANGELOG.md).
 
 ## Requirements
 
@@ -138,7 +138,7 @@ If the old config entries were deleted from *Settings → Devices & Services* be
 
 After migration, system entities keep their old `marstek_venus_system_*` IDs. If you want to rename them, go to **Settings → Devices & Services → Omnibattery → ⋯ → Recreate entity IDs**. This renames them in-place with history preserved, but any automations, templates, or Energy dashboard entries that reference the old IDs must be updated manually.
 
-## PCFiL fork: three-phase predictive charging (v1.6.14)
+## PCFiL fork: three-phase predictive charging (v1.6.15)
 
 The PCFiL fork keeps the original battery integrations and PD regulation while
 adding EDF Tempo-aware, per-phase **Time Slot** charging. The scenario is three
@@ -175,6 +175,27 @@ battery-sized budget, and it does not become a hidden second battery limit.
 The same calculation applies to weekly full charge, Tempo, predictive charging,
 low-SOC recovery and their planning/preview paths. See the
 [1.6.13 validation report](site-docs/fix-1.6.13-grid-charge-validation.md).
+
+### 1.6.15: solar outlook and energy cost estimates
+
+The Overview adds two read-only cards. **Weekly solar outlook** evaluates the
+remaining dated forecast only up to the configured weekly end time, with
+battery/phase deficits and explicit unknown or incomplete coverage. A global
+solar estimate never guarantees that all three phases can reach 100%.
+
+**Energy costs and savings** compares measured grid cost with the same periods
+without the managed batteries, and without panels when solar measurements
+allow it. It shows daily figures, cumulative savings and calendar months with
+coverage. Configure the current buy-price sensor (including EDF/RTE Tempo)
+and a separate export sensor or fixed export price in **Options → Energy costs
+and savings**. An absent export tariff is unknown; enter zero explicitly for
+unpaid export. These settings never change charging permissions.
+
+Prices, AC telemetry, restarts and local calendar boundaries are checked.
+Missing data is never a free-energy assumption; active/unknown integrated DC
+solar or backup-port flows suspend ambiguous comparisons. Estimates cover
+observed periods and exclude unprovided fixed charges. See the
+[setup, calculation limits and validation](site-docs/backport-1.6.15-observations.md).
 
 ### Selected 1.6.14 backports
 
@@ -279,7 +300,7 @@ For the EDF Tempo setup, authorized grid-charging hours are **22:00–06:00
 Europe/Paris**, including the period across midnight. Charging is evaluated
 at the beginning of the permitted slot and blocked outside that window.
 
-| Situation | Behaviour in v1.6.14 |
+| Situation | Behaviour in v1.6.15 |
 | --- | --- |
 | Entering a configured HC window | Immediate evaluation with current SOC and forecasts |
 | Predictive grid charging **active** | Full re-evaluation after **30 minutes** |

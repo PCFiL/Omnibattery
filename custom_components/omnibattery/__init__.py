@@ -267,6 +267,7 @@ from .infra.mac_tracking import publishable_macs
 from .infra.device_lookup import get_entry_device
 from .tracking.hourly_balance import HourlyBalanceManager
 from .tracking.non_responsive_tracker import NonResponsiveTracker
+from .tracking.savings_tracker import SavingsTracker
 from .tracking.daily_timeline import (
     ACTION_DISCHARGE,
     ACTION_GRID_CHARGE,
@@ -1423,6 +1424,7 @@ class ChargeDischargeController:
         # ConsumptionTracker owns its own Stores (consumption history, accumulators,
         # solar T_start). Set from async_setup_entry after the controller exists.
         self._consumption_tracker = None
+        self._savings_tracker = None
         self._accumulation_frozen = False
         self._daily_operation_timeline = None
         self.daily_operation_timeline = None
@@ -10681,6 +10683,7 @@ class ChargeDischargeController:
 
         steps = (
             ("consumption tracker", "_consumption_tracker", "async_save_all"),
+            ("cost and savings tracker", "_savings_tracker", "async_save"),
             ("phase demand profile", "_phase_demand_profile", "async_save"),
             ("hourly balance", "_hourly_balance_mgr", "async_unload"),
             ("daily operation timeline", "_daily_operation_timeline", "async_shutdown"),
@@ -10693,6 +10696,40 @@ class ChargeDischargeController:
                     await save()
                 except Exception:  # noqa: BLE001 - preserve remaining stores
                     _LOGGER.exception("Error saving %s on Home Assistant stop", label)
+
+    def _refresh_observational_features(self, now=None) -> None:
+        """Observe energy and forecasts without making control depend on them."""
+        if getattr(self, "_accumulation_frozen", False):
+            return
+        errors = getattr(self, "_observational_errors", set())
+        if not isinstance(errors, set):
+            errors = set()
+        for key, manager_name, method_name in (
+            ("cost_tracking", "_savings_tracker", "sample"),
+            ("weekly_solar", "_weekly_charge_mgr", "update_solar_outlook"),
+        ):
+            manager = getattr(self, manager_name, None)
+            update = getattr(manager, method_name, None)
+            if not callable(update):
+                continue
+            try:
+                update(now=now)
+                errors.discard(key)
+            except Exception:  # noqa: BLE001 - diagnostics must never stop PD
+                if key not in errors:
+                    _LOGGER.exception("Unable to refresh %s diagnostics", key)
+                errors.add(key)
+                if key == "weekly_solar":
+                    status = getattr(self, "_weekly_charge_status", {})
+                    if not isinstance(status, dict):
+                        status = self._weekly_charge_status = {}
+                    status.update({
+                        "solar_outlook": {"state": "unknown", "reason": "diagnostic_error"},
+                        "solar_sufficient": None,
+                        "energy_needed_kwh": None,
+                        "net_solar_kwh": None,
+                    })
+        self._observational_errors = errors
 
     async def _run_control_cycle(self, now=None):
         """Update the charge/discharge power of the batteries."""
@@ -10761,6 +10798,10 @@ class ChargeDischargeController:
             await self._consumption_tracker.accumulate_daily_home_energy()
             await self._consumption_tracker.accumulate_daily_grid_energy()
             self._consumption_tracker.maybe_save_accumulators()
+
+        # Accounting observes physical power even in manual/EV-pause modes.
+        # Solar outlook is explanatory only: it never authorizes grid charging.
+        ChargeDischargeController._refresh_observational_features(self, now=now)
 
         # The timeline is a diagnostic boundary. It observes the completed
         # telemetry/profile work and never gates or alters the control cycle.
@@ -12980,6 +13021,14 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, opened: li
     await consumption_tracker.load_accumulators()
     await consumption_tracker.load_daily_energy()
 
+    # Keep the entities available even before a price source is selected. The
+    # diagnostic exposes missing tariffs instead of inventing a zero price.
+    controller._savings_tracker = SavingsTracker(hass, controller)
+    try:
+        await controller._savings_tracker.async_load()
+    except Exception:  # noqa: BLE001 - accounting cannot prevent battery setup
+        _LOGGER.exception("Unable to restore cost and savings history")
+
     # Restore weekly charge completion state from previous session
     await controller._weekly_charge_mgr.load_state()
     await controller._charge_delay_mgr.load_state()
@@ -13498,6 +13547,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
         if controller and getattr(controller, "_phase_demand_profile", None) is not None:
             await _persist("phase demand profile", controller._phase_demand_profile.async_save)
+
+        savings = getattr(controller, "_savings_tracker", None)
+        if savings is not None:
+            await _persist("cost and savings tracker", savings.async_save)
 
         if controller:
             timeline = getattr(controller, "_daily_operation_timeline", None)

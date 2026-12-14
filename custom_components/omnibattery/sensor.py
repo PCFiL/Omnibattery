@@ -47,6 +47,9 @@ from .energy import (
     effective_total_discharging_energy,
 )
 from .tracking.consumption_profile import INTERVAL_COUNT, INTERVAL_MINUTES
+from .sensors.savings_sensors import (
+    SAVINGS_SENSOR_KINDS, SOLAR_SAVINGS_SENSOR_KINDS, SavingsSensor, SavingsHistorySensor,
+)
 from .sensors.aggregate_sensors import AGGREGATE_SENSOR_DEFINITIONS, SYSTEM_BATTERY_CELL_POWER_DEFINITION, MarstekVenusAggregateSensor, DailyGridAtMinSocSensor, SystemAlarmSensor, PdControlQualitySensor
 from .sensors.calculated_sensors import (
     MarstekVenusEfficiencySensor,
@@ -233,6 +236,14 @@ async def async_setup_entry(
 
     if controller:
         entities.append(ActiveBatteriesSensor(hass, entry, controller, coordinators))
+
+    savings = getattr(controller, "_savings_tracker", None)
+    if savings is not None:
+        kinds = list(SAVINGS_SENSOR_KINDS)
+        if savings.has_solar:
+            kinds.extend(SOLAR_SAVINGS_SENSOR_KINDS)
+        entities.extend(SavingsSensor(controller, savings, kind, hass.config.currency) for kind in kinds)
+        entities.append(SavingsHistorySensor(savings, hass.config.currency))
 
     # Add the three-phase protection status and per-phase diagnostic sensor.
     if controller:
@@ -744,6 +755,10 @@ class HighPriceDischargeSensor(SensorEntity):
 class WeeklyFullChargeSensor(SensorEntity):
     """Diagnostic sensor showing weekly full charge status and delay calculations."""
 
+    _unrecorded_attributes = frozenset({
+        "solar_outlook", "solar_sufficient", "energy_needed_kwh", "net_solar_kwh",
+    })
+
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry, controller) -> None:
         """Initialize the weekly full charge sensor."""
         self.hass = hass
@@ -776,6 +791,10 @@ class WeeklyFullChargeSensor(SensorEntity):
             "weekly_charge_day": self._controller.weekly_full_charge_day,
             "charge_delay_enabled": self._controller.charge_delay_enabled,
         }
+        status = self._controller._weekly_charge_status
+        for key in ("solar_outlook", "solar_sufficient", "energy_needed_kwh", "net_solar_kwh"):
+            if key in status:
+                attrs[key] = status[key]
         completion_reason = self._controller._weekly_charge_status.get("completion_reason")
         if completion_reason:
             attrs["completion_reason"] = completion_reason

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from copy import deepcopy
 from datetime import date, datetime, timedelta
 from math import isfinite
 from time import monotonic
@@ -33,10 +34,16 @@ from .pack_soc import control_vmax, soc_vs_ceiling
 from ..const import (
     DISCHARGE_ENGAGE_GRACE_S,
     DOMAIN,
+    MAX_SENSOR_STALE_S,
     NORMAL_BALANCE_BMS_CUTOFF_VERSIONS,
     NORMAL_BALANCE_RECAL_CUTOFF_CYCLES,
     NORMAL_BALANCE_TAPER_CELL_VOLTAGE,
     WEEKDAY_MAP,
+)
+from ..solar_forecast import (
+    read_remaining_solar_kwh,
+    solar_forecast_local_timezone,
+    solar_forecast_period_energy_between,
 )
 
 if TYPE_CHECKING:
@@ -58,6 +65,45 @@ _BMS_CUTOFF_REQUIRED_CYCLES = NORMAL_BALANCE_RECAL_CUTOFF_CYCLES
 # controller's clock, not by reading age: a driver that serves a cached device
 # state makes every poll look fresh.
 _BMS_CUTOFF_CONFIRM_S = 10
+
+
+def _outlook_number(value: Any, *, minimum: float = 0.0) -> float | None:
+    """Keep unknown telemetry distinct from a measured zero in the outlook."""
+    if isinstance(value, bool):
+        return None
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if isfinite(value) and value >= minimum else None
+
+
+def _outlook_periods_cover(periods: tuple, start: datetime, end: datetime) -> bool:
+    """Require dated evidence for the entire requested window, including night."""
+    cursor, finish = start.timestamp(), end.timestamp()
+    for period in sorted(periods, key=lambda item: item.start_ts):
+        if period.end_ts <= cursor:
+            continue
+        if period.start_ts > cursor + 1e-6:
+            return False
+        cursor = max(cursor, period.end_ts)
+        if cursor >= finish - 1e-6:
+            return True
+    return False
+
+
+def _outlook_soc_fresh(coordinator: Any, keys: list[str], now: datetime) -> bool:
+    """Require real recent SOC reads; connection health alone is not freshness."""
+    times = getattr(coordinator, "_key_update_times", None)
+    if not isinstance(times, dict):
+        return False
+    for key in keys:
+        stamp = times.get(key)
+        if not isinstance(stamp, datetime) or stamp.tzinfo is None:
+            return False
+        if not 0 <= now.timestamp() - stamp.timestamp() <= MAX_SENSOR_STALE_S:
+            return False
+    return True
 
 
 class WeeklyFullChargeManager:
@@ -527,6 +573,258 @@ class WeeklyFullChargeManager:
 
         # The scheduled owner remains active through maintenance and top-ups.
         return True
+
+    def update_solar_outlook(self, *, now: datetime | None = None) -> dict:
+        """Publish a solar energy estimate without advancing weekly control.
+
+        The horizon is this fork's exact weekly window, not the rest of the
+        civil day. Dated zero production is evidence; an absent or partial
+        forecast is not. A fleet energy surplus cannot prove that independent
+        phases can each reach full, so the global estimate and that verdict
+        stay separate. No power, blocker, completion or hold state is changed.
+        """
+        ctrl = self._controller
+        outlook = {
+            "state": "unknown",
+            "reason": "not_evaluated",
+            "diagnostic_only": True,
+            "scope": "automatic_batteries",
+            "solar_sufficient": None,
+            "global_solar_sufficient": None,
+            "energy_needed_kwh": None,
+            "solar_kwh": None,
+            "net_solar_kwh": None,
+            "consumption_kwh": None,
+            "consumption_source": None,
+            "consumption_mature": False,
+            "forecast_source": None,
+            "forecast_coverage": "unknown",
+            "window_start": None,
+            "window_end": None,
+            "horizon_start": None,
+            "updated_at": None,
+            "batteries": {},
+            "phases": {},
+            "excluded_batteries": [],
+            "limitations": [
+                "energy_estimate_not_charge_authorization",
+                "conversion_losses_and_charge_limits_not_modelled",
+            ],
+        }
+        try:
+            self._calculate_solar_outlook(outlook, now=now or dt_util.now())
+        except Exception as exc:  # noqa: BLE001 - diagnostics must never abort control
+            # Do not keep a formerly positive verdict if an input disappears
+            # or a provider/profile cannot currently be read.
+            outlook.update(
+                state="unknown", reason="calculation_unavailable",
+                solar_sufficient=None, global_solar_sufficient=None,
+                solar_kwh=None, net_solar_kwh=None,
+            )
+            _LOGGER.debug("Weekly solar outlook unavailable: %s", exc)
+        status = getattr(ctrl, "_weekly_charge_status", None)
+        if not isinstance(status, dict):
+            status = ctrl._weekly_charge_status = {}
+        status.update(
+            solar_outlook=outlook,
+            solar_sufficient=outlook["solar_sufficient"],
+            energy_needed_kwh=outlook["energy_needed_kwh"],
+            net_solar_kwh=outlook["net_solar_kwh"],
+        )
+        return deepcopy(outlook)
+
+    def _calculate_solar_outlook(self, result: dict, *, now: datetime) -> None:
+        """Read schedule, battery and forecast evidence for the diagnostic."""
+        ctrl = self._controller
+        hass = getattr(ctrl, "hass", None) or getattr(self, "_hass", None)
+        zone = solar_forecast_local_timezone(hass, ctrl, now)
+        now = now.replace(tzinfo=zone) if now.tzinfo is None else now.astimezone(zone)
+        result.update(updated_at=now.isoformat(), horizon_start=now.isoformat())
+        data = getattr(getattr(ctrl, "config_entry", None), "data", {}) or {}
+        if not getattr(ctrl, "weekly_full_charge_enabled", False):
+            result.update(state="inactive", reason="feature_disabled")
+            return
+        if (getattr(ctrl, "_force_full_charge", False)
+                and getattr(ctrl, "weekly_full_charge_complete", False)):
+            result.update(state="inactive", reason="one_shot_complete")
+            return
+        start = data.get(CONF_WEEKLY_START, DEFAULT_WEEKLY_START)
+        end = data.get(CONF_WEEKLY_END, DEFAULT_WEEKLY_END)
+        try:
+            cycle = active_cycle_date(
+                now, start=start, end=end,
+                weekday=WEEKDAY_MAP[getattr(ctrl, "weekly_full_charge_day", None)],
+            )
+            first, last = parse_clock(start), parse_clock(end)
+        except (KeyError, TypeError, ValueError):
+            result["reason"] = "invalid_weekly_window"
+            return
+        if cycle is None:
+            if getattr(ctrl, "_force_full_charge", False):
+                result["reason"] = "one_shot_without_scheduled_deadline"
+            else:
+                result.update(state="inactive", reason="outside_weekly_window")
+            return
+        deadline = datetime.combine(
+            cycle + timedelta(days=1) if first > last else cycle,
+            last, tzinfo=zone,
+        )
+        result.update(
+            window_start=datetime.combine(cycle, first, tzinfo=zone).isoformat(),
+            window_end=deadline.isoformat(),
+        )
+        if getattr(ctrl, "ev_charging_pause_enabled", False):
+            result.update(state="paused", reason="ev_pause")
+            return
+        if getattr(ctrl, "manual_mode_enabled", False):
+            result.update(state="paused", reason="manual_mode")
+            return
+
+        batteries = result["batteries"]
+        battery_needs = []
+        for coordinator in getattr(ctrl, "coordinators", ()) or ():
+            name = getattr(coordinator, "name", None)
+            if not isinstance(name, str) or not name:
+                result["reason"] = "invalid_battery_identity"
+                return
+            if self._other_owner(coordinator) or getattr(coordinator, "rs485_user_disabled", False):
+                result["excluded_batteries"].append(name)
+                continue
+            values = getattr(coordinator, "data", None) or {}
+            soc = _outlook_number(values.get("battery_soc"))
+            capacity = _outlook_number(values.get("battery_total_energy"))
+            pack_keys = [key for key in values if key.startswith("battery_soc_pack_")]
+            packs_valid = all(
+                (value := _outlook_number(values[key])) is not None and value <= 100
+                for key in pack_keys
+            )
+            soc_fresh = _outlook_soc_fresh(coordinator, ["battery_soc", *pack_keys], now)
+            usable = (
+                getattr(coordinator, "is_available", True)
+                and soc is not None and soc <= 100
+                and capacity is not None and capacity > 0
+                and soc_fresh and packs_valid
+            )
+            # The aggregate may say 100 while a coupled pack is still filling.
+            # Do not turn its least-full SOC into a made-up fleet energy gap.
+            pack_full = soc is not None and soc_vs_ceiling(coordinator, soc) >= 100
+            needed = capacity * (100.0 - soc) / 100.0 if usable else None
+            if usable and needed == 0 and not pack_full:
+                needed = None
+            battery_needs.append(needed)
+            batteries[name] = {
+                "soc": soc,
+                "soc_fresh": soc_fresh,
+                "capacity_kwh": capacity,
+                "energy_needed_kwh": round(needed, 3) if needed is not None else None,
+                "reported_full": bool(usable and soc == 100 and pack_full),
+            }
+        if not batteries:
+            result.update(state="inactive", reason="no_automatic_battery")
+            return
+        self._solar_outlook_phases(result, data)
+        if any(value is None for value in battery_needs):
+            result["reason"] = "battery_data_unavailable"
+            return
+        needed = sum(battery_needs)
+        result["energy_needed_kwh"] = round(needed, 3)
+        if all(value["reported_full"] for value in batteries.values()):
+            result.update(
+                state="already_full", reason="reported_soc_full",
+                solar_sufficient=True, global_solar_sufficient=True,
+            )
+            return
+
+        forecast = read_remaining_solar_kwh(hass, ctrl, now=now, update_controller=False)
+        result["forecast_source"] = forecast.source
+        if forecast.source == "fallback" or forecast.conversion == "unsafe_zero":
+            result.update(reason="forecast_unavailable", forecast_coverage="missing")
+            return
+        periods = tuple(forecast.periods or ())
+        if not periods:
+            # A daily total cannot tell how much sun falls before a 06:00 or
+            # midday finish. Keep it separate from an energy budget in-window.
+            result.update(reason="dated_forecast_required", forecast_coverage="undated")
+            return
+        if not _outlook_periods_cover(periods, now, deadline):
+            result.update(reason="forecast_window_incomplete", forecast_coverage="partial")
+            return
+        solar = solar_forecast_period_energy_between(periods, now, deadline, timezone=zone)
+        result.update(solar_kwh=round(solar, 3), forecast_coverage="complete")
+
+        tracker = getattr(ctrl, "_consumption_tracker", None)
+        predict = getattr(tracker, "forecast_consumption_between", None)
+        consumption = None
+        if callable(predict):
+            try:
+                demand = predict(now, deadline, fallback="legacy_daily")
+                consumption = _outlook_number(demand.energy_kwh)
+                if consumption is not None:
+                    result.update(
+                        consumption_kwh=round(consumption, 3),
+                        consumption_source=getattr(demand, "source", None),
+                        consumption_mature=bool(getattr(demand, "mature", False)),
+                    )
+            except Exception as exc:  # noqa: BLE001 - missing profile remains unknown
+                _LOGGER.debug("Weekly solar outlook consumption unavailable: %s", exc)
+        if consumption is not None:
+            net_solar = solar - consumption
+            result.update(
+                net_solar_kwh=round(net_solar, 3),
+                global_solar_sufficient=net_solar + 1e-9 >= needed,
+            )
+        # A complete zero/night forecast or a total below the battery gap is
+        # already decisive, even when the household profile is unavailable.
+        if solar + 1e-9 < needed:
+            result.update(
+                state="insufficient", reason="solar_energy_below_battery_need",
+                solar_sufficient=False, global_solar_sufficient=False,
+            )
+        elif consumption is None:
+            result["reason"] = "consumption_forecast_unavailable"
+        elif not result["consumption_mature"]:
+            result["reason"] = "consumption_forecast_not_mature"
+        elif not result["global_solar_sufficient"]:
+            result.update(
+                state="insufficient", reason="solar_energy_below_total_need",
+                solar_sufficient=False,
+            )
+        else:
+            # This is deliberately not a charge promise: losses, electrical
+            # limits and permissions are outside this diagnostic. In phase PD
+            # even a good global balance leaves local PV attribution unknown.
+            result.update(
+                state="estimate",
+                reason="phase_solar_distribution_unknown" if result["phases"] else "global_energy_estimate_only",
+            )
+
+    def _solar_outlook_phases(self, result: dict, data: dict) -> None:
+        """Expose local deficits without assigning a fraction of global PV."""
+        runtime = getattr(self._controller, "_phase_runtime", None)
+        channels = getattr(runtime, "channels", None)
+        if channels is None:
+            channels = data.get("phase_pd_channels", ())
+        for channel in channels or ():
+            if isinstance(channel, dict):
+                phase, name = channel.get("phase"), channel.get("battery")
+                enabled = channel.get("enabled", False)
+            else:
+                phase = getattr(channel, "phase", None)
+                name = getattr(channel, "battery_key", None)
+                enabled = getattr(channel, "enabled", False)
+            if not enabled or phase not in {"L1", "L2", "L3"}:
+                continue
+            battery = result["batteries"].get(name)
+            if battery is None:
+                continue
+            full = battery["reported_full"]
+            result["phases"][phase] = {
+                "battery": name,
+                "energy_needed_kwh": battery["energy_needed_kwh"],
+                "solar_kwh": None,
+                "solar_sufficient": True if full else None,
+                "reason": "reported_soc_full" if full else "phase_solar_forecast_unavailable",
+            }
 
     async def load_state(self) -> None:
         """Load persisted weekly charge state from storage.

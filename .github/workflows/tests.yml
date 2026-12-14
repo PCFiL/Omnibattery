@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [unit, ha-flows, historical-regressions, phase-transitions, nightly-charging, upstream-backports]
+        suite: [unit, ha-flows, historical-regressions, phase-transitions, nightly-charging, upstream-backports, observations]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,6 +27,10 @@ jobs:
           python-version: "3.14"
           cache: pip
           cache-dependency-path: requirements-test.txt
+      - uses: actions/setup-node@v4
+        if: matrix.suite == 'unit' || matrix.suite == 'observations'
+        with:
+          node-version: "24"
       - name: Record tested revision
         run: |
           mkdir -p test-results
@@ -44,6 +48,17 @@ jobs:
           set -euo pipefail
           report="test-results/${TEST_SUITE}.xml"
           case "$TEST_SUITE" in
+            observations)
+              # Read-only diagnostics and monetary estimates, including the
+              # actual panel JavaScript with unknown/stale data fixtures.
+              node --check custom_components/omnibattery/frontend/marstek-panel.js
+              python -m pytest -o addopts="" -ra --junitxml="$report" \
+                tests/test_weekly_solar_outlook_1615.py \
+                tests/test_savings_tracker.py \
+                tests/test_savings_options_1615.py \
+                tests/test_observation_integration_1615.py \
+                tests/test_frontend_observations_1615.py
+              ;;
             unit)
               # pytest.ini disables the HA plugin's autouse fixtures, NOT
               # the real HA modules. Tests requiring hass run in ha-flows.
@@ -53,6 +68,7 @@ jobs:
               # Separate job: a unit failure must never hide the HA flows.
               # Only async hass-fixture files belong here; see pytest.ini.
               python -m pytest -o addopts="" -ra --junitxml="$report" \
+                tests/test_savings_tracker.py::test_real_home_assistant_store_round_trip \
                 tests/test_config_backup.py \
                 tests/test_domain_migration.py \
                 tests/test_system_uid_migration.py \
@@ -135,6 +151,7 @@ jobs:
               # writer independently of unrelated historical unit failures.
               # Battery I/O is simulated; this does not contact live devices.
               python -m pytest -v --junitxml="$report" \
+                tests/test_weekly_solar_outlook_1615.py \
                 tests/test_nightly_charge_orchestration.py \
                 tests/test_nightly_realistic_inputs.py \
                 tests/test_weekly_grid_charge_headroom.py \
