@@ -30,7 +30,6 @@ from ..const import (
 from ..pricing.solar_timeline import PROGRESS_BIN_COUNT
 from ..drivers.base import has_connected_mppt_pv
 from .consumption_profile import (
-    INTERVAL_COUNT,
     INTERVAL_SECONDS,
     MAX_SAMPLE_GAP_SECONDS,
     _as_timestamp,

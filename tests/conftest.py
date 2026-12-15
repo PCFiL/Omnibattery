@@ -80,13 +80,12 @@ def _restore_current_event_loop():
     event loop``, so every test after the first one errors at setup.
     """
     yield
-    policy = asyncio.get_event_loop_policy()
     try:
-        loop = policy.get_event_loop()
+        loop = asyncio.get_event_loop()
     except RuntimeError:
         loop = None
     if loop is None or loop.is_closed():
-        policy.set_event_loop(policy.new_event_loop())
+        asyncio.set_event_loop(asyncio.new_event_loop())
 
 
 class _FakeMarstekDriver:

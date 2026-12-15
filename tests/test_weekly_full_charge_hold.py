@@ -360,3 +360,66 @@ async def test_unconfirmed_cutoffs_show_waiting_instead_of_charging_or_maintenan
     assert weekly.controller._weekly_charge_status["state"] == "Waiting for 100% cutoff"
     assert all(not state["cutoff_confirmed"]
                for state in weekly.controller._weekly_charge_status["batteries"].values())
+
+
+@pytest.mark.parametrize("stale_data", [True, False])
+async def test_scheduled_completion_waits_for_a_missing_phase_and_recovers(weekly, stale_data):
+    for battery in weekly.batteries:
+        battery.data["battery_soc"] = 100
+    missing = weekly.batteries[2]
+    missing.is_available = False
+    if not stale_data:
+        missing.data.clear()
+    await weekly.manager.handle_registers()
+
+    assert weekly.controller.weekly_full_charge_complete is False
+    assert weekly.manager.charge_requested(missing) is False
+    assert weekly.manager.is_battery_full(missing) is False
+    missing.set_charge_cutoff.assert_not_awaited()
+    for battery in weekly.batteries[:2]:
+        assert weekly.manager.charge_requested(battery) is False
+
+    missing.is_available = True
+    missing.data.update(battery_soc=80, battery_power=0)
+    await weekly.manager.handle_registers()
+    missing.set_charge_cutoff.assert_awaited_once_with(100)
+    assert weekly.manager.charge_requested(missing) is True
+    assert weekly.controller.weekly_full_charge_complete is False
+    missing.data["battery_soc"] = 100
+    await weekly.manager.handle_registers()
+    assert weekly.controller.weekly_full_charge_complete is True
+    for battery in weekly.batteries[:2]:
+        battery.set_charge_cutoff.assert_awaited_once_with(100)
+
+
+async def test_reconnected_phase_reconfirms_ceiling_without_rewriting_peers(weekly):
+    await weekly.manager.handle_registers()
+    missing = weekly.batteries[2]
+    missing.is_available = False
+    await weekly.manager.handle_registers()
+    missing.is_available = True
+    missing.max_soc = missing.data["soc_set"] = 90
+    assert not weekly.manager.charge_requested(missing)
+    await weekly.manager.handle_registers()
+    assert weekly.manager.charge_requested(missing)
+    assert missing.max_soc == 100
+    assert missing.set_charge_cutoff.await_count == 2
+    for battery in weekly.batteries[:2]:
+        battery.set_charge_cutoff.assert_awaited_once_with(100)
+
+
+async def test_one_shot_does_not_arm_hysteresis_on_disconnected_peer(weekly):
+    weekly.controller._force_full_charge = True
+    for battery in weekly.batteries:
+        battery.data["battery_soc"] = 100
+    missing = weekly.batteries[2]
+    missing.is_available = False
+    await weekly.manager.handle_registers()
+    assert weekly.controller.weekly_full_charge_complete
+    assert not missing._hysteresis_active
+    missing.set_charge_cutoff.assert_not_awaited()
+    details = weekly.controller._weekly_charge_status["batteries"][missing.name]
+    assert details["completion_reason"] == "not_confirmed"
+    for battery in weekly.batteries[:2]:
+        assert battery._hysteresis_active
+        assert battery.max_soc == 90

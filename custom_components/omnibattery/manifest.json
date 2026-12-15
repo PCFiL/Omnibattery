@@ -27,7 +27,7 @@
   "requirements": [
     "pymodbus>=3.8.0"
   ],
-  "version": "1.6.15",
+  "version": "1.6.16",
   "zeroconf": [
     "_modbus._tcp.local."
   ]

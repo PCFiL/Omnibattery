@@ -30,9 +30,18 @@ for name in ("homeassistant", "homeassistant.core", "homeassistant.helpers",
 sys.modules["homeassistant.core"].callback = lambda fn: fn
 sys.modules["homeassistant.helpers.storage"].Store = object
 sys.modules["homeassistant.util.dt"].now = lambda: datetime.now(timezone.utc)
+sys.modules["homeassistant.util.dt"].utcnow = lambda: datetime.now(timezone.utc)
 const = types.ModuleType("custom_components.omnibattery.const")
 const.DOMAIN = "omnibattery"
 sys.modules[const.__name__] = const
+
+# Load only the dependency-free driver contract. Importing the complete
+# package would initialise all the HA and Modbus hardware drivers.
+drivers = types.ModuleType("custom_components.omnibattery.drivers")
+drivers.__path__ = [str(ROOT / "custom_components/omnibattery/drivers")]
+sys.modules[drivers.__name__] = drivers
+from custom_components.omnibattery.drivers.base import DELIVERED_AC_POWER_KEY
+drivers.DELIVERED_AC_POWER_KEY = DELIVERED_AC_POWER_KEY
 
 import pytest
 raise SystemExit(pytest.main([

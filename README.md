@@ -5,16 +5,16 @@
 **Omnibattery** is your one stop Home Assistant integration designed to monitor and control pluggable solar batteries, as of today, the following ones are supported:
 
 - Marstek Venus E and C (v2 and v3), Venus D and Venus A via Modbus TCP
-- Zendure SolarFlow 4000 Mix Pro, 4000 Mix AC+, 3000 Mix AC+, 2400 AC+, 2400 AC Pro, 1600 AC+, 800 Pro, 800 Plus and 800 (Local API)
+- Zendure SolarFlow 4000 Mix Pro, 4000 Mix AC+, 3000 Mix AC+, 2400 AC+, 2400 AC Pro, 1600 AC+, 800 Pro 2, 800 Pro, 800 Plus and 800 (Local API)
 - Anker SOLIX Solarbank Max AC and Solarbank 4 E5000 Pro via Modbus TCP (thanks @wouterbouvy!)
 - Sessy Home Battery (Looking for testers!!!)
 - Hoymiles MS-A2 and HiBattery MQTT models
 
 > [!NOTE]
-> **PCFiL fork (v1.6.15):** This repository includes additional three-phase
+> **PCFiL fork (v1.6.16):** This repository includes additional three-phase
 > predictive charging, EDF Tempo, AROME forecasting and safety improvements
 > beyond the [original ffunes/Omnibattery project](https://github.com/ffunes/Omnibattery).
-> See [fork-specific behaviour](#pcfil-fork-three-phase-predictive-charging-v1615)
+> See [fork-specific behaviour](#pcfil-fork-three-phase-predictive-charging-v1616)
 > and the [changelog](CHANGELOG.md). Features documented on the original
 > project's website may differ from this fork.
 
@@ -61,7 +61,7 @@ Full documentation (configuration, features, entities, troubleshooting) is avail
 
 **[Upstream Omnibattery documentation](https://ffunes.github.io/Omnibattery/)** (general features).
 
-For this fork's additional features, see the [three-phase charging guide below](#pcfil-fork-three-phase-predictive-charging-v1615), [Tempo preview and phase recovery](docs/tempo-preview.md), [EDF Tempo](site-docs/features/edf-tempo.md), [AROME solar forecasts](site-docs/features/arome-solar-forecast.md), and [CHANGELOG.md](CHANGELOG.md).
+For this fork's additional features, see the [three-phase charging guide below](#pcfil-fork-three-phase-predictive-charging-v1616), [Tempo preview and phase recovery](docs/tempo-preview.md), [EDF Tempo](site-docs/features/edf-tempo.md), [AROME solar forecasts](site-docs/features/arome-solar-forecast.md), and [CHANGELOG.md](CHANGELOG.md).
 
 ## Requirements
 
@@ -138,7 +138,7 @@ If the old config entries were deleted from *Settings → Devices & Services* be
 
 After migration, system entities keep their old `marstek_venus_system_*` IDs. If you want to rename them, go to **Settings → Devices & Services → Omnibattery → ⋯ → Recreate entity IDs**. This renames them in-place with history preserved, but any automations, templates, or Energy dashboard entries that reference the old IDs must be updated manually.
 
-## PCFiL fork: three-phase predictive charging (v1.6.15)
+## PCFiL fork: three-phase predictive charging (v1.6.16)
 
 The PCFiL fork keeps the original battery integrations and PD regulation while
 adding EDF Tempo-aware, per-phase **Time Slot** charging. The scenario is three
@@ -175,6 +175,25 @@ battery-sized budget, and it does not become a hidden second battery limit.
 The same calculation applies to weekly full charge, Tempo, predictive charging,
 low-SOC recovery and their planning/preview paths. See the
 [1.6.13 validation report](site-docs/fix-1.6.13-grid-charge-validation.md).
+
+### 1.6.16 — Weekly charge, local time and thermal status
+
+A scheduled weekly charge waits for each automatically managed battery to
+report full. After a disconnect, only the returning battery needs its hardware
+ceiling confirmed again. Discharge and incomplete Zendure power reports cannot
+count as new BMS refusal samples. The scheduled end and hysteresis still apply.
+
+Pricing and daily counters use Home Assistant local time. Overnight operation
+slots belong to their starting weekday. EDF Tempo keeps its Paris calendar and
+the exclusive 06:00 end of off-peak charging.
+
+With temperature limiting configured, see
+`binary_sensor.omnibattery_temperature_charge_limit_status` in the panel.
+Its per-battery percentage describes the thermal curve before other limits.
+When enabled, a known reduction takes priority. If readings are incomplete
+and no reduction is known, the state is unknown.
+
+See the [audit and comparison with upstream 2.0.1 (French)](site-docs/audit-1.6.16.md).
 
 ### 1.6.15: solar outlook and energy cost estimates
 
@@ -300,7 +319,7 @@ For the EDF Tempo setup, authorized grid-charging hours are **22:00–06:00
 Europe/Paris**, including the period across midnight. Charging is evaluated
 at the beginning of the permitted slot and blocked outside that window.
 
-| Situation | Behaviour in v1.6.15 |
+| Situation | Behaviour in v1.6.16 |
 | --- | --- |
 | Entering a configured HC window | Immediate evaluation with current SOC and forecasts |
 | Predictive grid charging **active** | Full re-evaluation after **30 minutes** |

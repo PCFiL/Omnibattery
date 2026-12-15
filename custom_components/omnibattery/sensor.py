@@ -24,6 +24,7 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
+from .infra.clock import local_now, operation_slot_matches
 from .infra.entity_naming import english_entity_id, system_entity_id, SYSTEM_UNIQUE_ID_PREFIX
 from .const import (
     DOMAIN,
@@ -460,76 +461,33 @@ class DischargeWindowSensor(SensorEntity):
         self._attr_entity_category = EntityCategory.DIAGNOSTIC
         self._attr_should_poll = True
 
+    def _window(self) -> tuple[int, int | None]:
+        """Count allowed discharge windows and keep the original panel index."""
+        now = local_now()
+        count = 0
+        active = None
+        for index, slot in enumerate(self.entry.data.get("no_discharge_time_slots", []), 1):
+            if not slot.get("enabled", True) or not slot.get("allow_discharge", DEFAULT_SLOT_ALLOW_DISCHARGE):
+                continue
+            count += 1
+            if active is None and operation_slot_matches(slot, now):
+                active = index
+        return count, active
+
     @property
     def native_value(self) -> str:
         """Return the current discharge window status."""
-        from datetime import datetime, time as dt_time
-
-        all_slots = self.entry.data.get("no_discharge_time_slots", [])
-        # Only slots that govern discharge define a discharge window. Charge-only
-        # slots (allow_discharge=False) leave discharge unrestricted.
-        enabled_slots = [
-            s for s in all_slots
-            if s.get("enabled", True) and s.get("allow_discharge", DEFAULT_SLOT_ALLOW_DISCHARGE)
-        ]
-
-        if not enabled_slots:
+        count, active = self._window()
+        if not count:
             return "no_slots"
-
-        now = datetime.now()
-        current_time = now.time()
-        current_day = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"][now.weekday()]
-
-        for i, slot in enumerate(enabled_slots):
-            if current_day not in slot.get("days", []):
-                continue
-            try:
-                start_time = dt_time.fromisoformat(slot["start_time"])
-                end_time = dt_time.fromisoformat(slot["end_time"])
-            except Exception:
-                continue
-            if start_time <= current_time <= end_time:
-                return "active"
-
-        return "inactive"
+        return "active" if active is not None else "inactive"
 
     @property
     def extra_state_attributes(self) -> dict:
         """Return configuration details of all time slots."""
         all_slots = self.entry.data.get("no_discharge_time_slots", [])
-        enabled_slots = [
-            s for s in all_slots
-            if s.get("enabled", True) and s.get("allow_discharge", DEFAULT_SLOT_ALLOW_DISCHARGE)
-        ]
-        attrs = {
-            "slots_configured": len(enabled_slots),
-        }
-
-        # Find active slot number
-        from datetime import datetime, time as dt_time
-        now = datetime.now()
-        current_time = now.time()
-        current_day = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"][now.weekday()]
-        active_slot = None
-
-        # Index over the full slot list so the number matches the panel's
-        # "Franja N" (switch time_slot_{index}); skip slots that don't govern
-        # discharge inline rather than enumerating the filtered list.
-        for i, slot in enumerate(all_slots):
-            if not slot.get("enabled", True) or not slot.get("allow_discharge", DEFAULT_SLOT_ALLOW_DISCHARGE):
-                continue
-            if current_day not in slot.get("days", []):
-                continue
-            try:
-                start_time = dt_time.fromisoformat(slot["start_time"])
-                end_time = dt_time.fromisoformat(slot["end_time"])
-            except Exception:
-                continue
-            if start_time <= current_time <= end_time:
-                active_slot = i + 1
-                break
-
-        attrs["active_slot"] = active_slot
+        count, active = self._window()
+        attrs = {"slots_configured": count, "active_slot": active}
 
         # Add details for each configured slot (all slots, not just enabled)
         for i, slot in enumerate(all_slots):

@@ -441,6 +441,12 @@ def test_four_weekday_samples_are_weighted_by_age_and_profile_becomes_mature():
     profile._today = lambda: date(2026, 8, 15)
     forecast = profile.forecast_for_date(date(2026, 8, 17))
 
+    # The independent recent-level correction applies after the weekday blend.
+    assert forecast.level_factor == pytest.approx(0.8)
+    assert forecast.intervals_kwh[40] == pytest.approx(1.6)
+    assert forecast.energy_kwh == pytest.approx(1.6 * INTERVAL_COUNT)
+    profile._recent_level = lambda *_args: 1.0
+    forecast = profile.forecast_for_date(date(2026, 8, 17))
     # Weighted weekday mean = (1 + .75*2 + .50*3 + .25*4) / 2.5 = 2.
     assert forecast.mature is True
     assert forecast.source == "profile"

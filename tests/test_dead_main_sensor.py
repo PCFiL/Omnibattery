@@ -87,7 +87,8 @@ def _ctrl(
     elif state is None:
         state = _state(reported_s_ago=silent_for_s or 0.0)
     return SimpleNamespace(
-        hass=SimpleNamespace(states=_FakeStates(state)),
+        hass=SimpleNamespace(states=_FakeStates(state), state=omnibattery_init.CoreState.starting),
+        _meter_wait_since=None,
         config_entry=SimpleNamespace(entry_id="abc123"),
         consumption_sensor=sensor,
         previous_power=previous_power,

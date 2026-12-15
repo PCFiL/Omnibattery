@@ -144,3 +144,36 @@ def test_empty_manual_schedule_preserves_unrestricted_automatic_operation(monkey
         assert controller._get_active_slot(battery) is None
         assert controller._is_time_slot_allowed(battery, True) is True
         assert controller._is_time_slot_allowed(battery, False) is True
+
+
+@pytest.mark.parametrize(
+    ("local_time", "active"),
+    [
+        ("2026-11-09T05:30:00", False),
+        ("2026-11-09T22:00:00", True),
+        ("2026-11-10T00:01:00", True),
+        ("2026-11-10T06:00:00", True),
+        ("2026-11-10T06:00:01", False),
+        ("2026-11-10T23:00:00", False),
+    ],
+)
+def test_discharge_window_and_hourly_balance_match_overnight_operation(monkeypatch, local_time, active):
+    from custom_components.omnibattery.sensor import DischargeWindowSensor
+    from custom_components.omnibattery.tracking.hourly_balance import HourlyBalanceManager
+
+    ctrl = _controller([_slot(enabled=False), _slot(allow_discharge=True)])
+    sensor = DischargeWindowSensor(None, ctrl.config_entry)
+    balance = HourlyBalanceManager.__new__(HourlyBalanceManager)
+    balance._config_entry = ctrl.config_entry
+    with _set_ha_clock(monkeypatch, local_time):
+        assert ctrl._is_time_slot_allowed(ctrl.coordinators[0], False) is active
+        assert sensor.native_value == ("active" if active else "inactive")
+        assert sensor.extra_state_attributes["active_slot"] == (2 if active else None)
+        assert balance._is_in_active_slot() is active
+
+
+@pytest.mark.parametrize("bad", [{"start_time": "22:00+01:00"}, {"days": None}, {"end_time": "bad"}])
+def test_invalid_manual_window_cannot_grant_access(monkeypatch, bad):
+    ctrl = _controller([_slot(**bad)])
+    with _set_ha_clock(monkeypatch, "2026-11-09T23:00:00"):
+        assert not ctrl._is_time_slot_allowed(ctrl.coordinators[0], True)

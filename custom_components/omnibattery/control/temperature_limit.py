@@ -16,6 +16,7 @@ unchanged (fail-safe: a sensor gap never throttles charging).
 from __future__ import annotations
 
 import logging
+from math import isfinite
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -59,14 +60,22 @@ class TemperatureChargeLimitManager:
         attr = "min_charge_power_w" if is_charging else "min_discharge_power_w"
         return int(getattr(caps, attr, 0) or 0)
 
-    def _apply(self, coordinator, limit: int, is_charging: bool) -> int:
-        """Cap ``limit`` by the thermal derate factor (fail-safe passthrough)."""
-        temp = (coordinator.data or {}).get("internal_temperature")
-        if temp is None:
-            return limit
+    @staticmethod
+    def _temperature(coordinator) -> float | None:
+        """Use the same finite reading for control and diagnostics."""
+        value = (coordinator.data or {}).get("internal_temperature")
+        if value is None or isinstance(value, bool):
+            return None
         try:
-            temp_f = float(temp)
-        except (TypeError, ValueError):
+            temp = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return temp if isfinite(temp) else None
+
+    def _apply(self, coordinator, limit: int, is_charging: bool) -> int:
+        """Cap the limit by the thermal factor when telemetry is usable."""
+        temp_f = self._temperature(coordinator)
+        if temp_f is None:
             return limit
 
         factor = self._derate_factor(temp_f)
@@ -100,17 +109,12 @@ class TemperatureChargeLimitManager:
         c = self._controller
         status: dict = {}
         for coordinator in c.coordinators:
-            data = coordinator.data or {}
-            temp = data.get("internal_temperature")
-            try:
-                temp_f = float(temp) if temp is not None else None
-            except (TypeError, ValueError):
-                temp_f = None
+            temp_f = self._temperature(coordinator) if getattr(coordinator, "is_available", True) else None
             factor = self._derate_factor(temp_f) if temp_f is not None else 1.0
             status[coordinator.name] = {
                 "enabled": c.temp_charge_limit_enabled,
                 "apply_discharge": c.temp_limit_apply_discharge,
-                "internal_temperature": temp,
+                "internal_temperature": temp_f,
                 "limit_c": c._temp_charge_limit_c,
                 "band_c": c._temp_charge_limit_band_c,
                 "floor_pct": c._temp_charge_limit_floor_pct,

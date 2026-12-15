@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 from homeassistant.core import State
 
 from custom_components.omnibattery import ChargeDischargeController
@@ -46,6 +47,14 @@ def _state(value, reported_at, *, updated_at=None, attributes=None):
         last_reported=reported_at,
         last_updated=updated_at or reported_at,
     )
+
+
+@pytest.fixture(autouse=True)
+def _nighttime(monkeypatch):
+    # Exercise charging with the real off-peak gate regardless of CI time.
+    from homeassistant.util import dt as dt_util
+
+    monkeypatch.setattr(dt_util, "now", lambda: datetime(2026, 1, 1, tzinfo=timezone.utc))
 
 
 def _main_controller(state_holder, pd_calls):
@@ -90,8 +99,15 @@ def _main_controller(state_holder, pd_calls):
         _balance_monitor=None,
         _pricing_mgr=SimpleNamespace(maybe_check_price_data_health=lambda: None),
         manual_mode_enabled=False,
+        ev_charging_pause_enabled=False,
+        _refresh_tempo_control_state=lambda: None,
+        _reconcile_tempo_hardware_cutoffs=_async_noop,
+        _sync_full_charge_handoff=lambda: None,
+        _apply_dead_meter_fallback=_async_false,
+        _handle_tempo_grid_charge=_async_false,
+        _handle_weekly_grid_charge=_async_false,
         _weekly_charge_mgr=SimpleNamespace(
-            handle_registers=_async_noop, is_battery_full=lambda c: False,
+            is_active=lambda: False, handle_registers=_async_noop, is_battery_full=lambda c: False,
         ),
         _charge_delay_mgr=SimpleNamespace(handle_daily_reset_and_eval=lambda: None),
         _refresh_operation_blockers=lambda: None,
@@ -145,6 +161,7 @@ def _main_controller(state_holder, pd_calls):
         _stop_all_batteries_for_block=_async_noop,
         _refresh_effective_system_capacities=lambda: None,
         no_pd_mode_enabled=False,
+        _delivered_power_reliable=lambda: True,
         _check_feedforward_step=lambda _error: False,
         _compute_pd_new_power=_pd,
         _apply_zero_cross_hold=lambda power, _error, stale_recalc=False: power,
@@ -467,6 +484,7 @@ def _predictive_controller(state_holder, writes):
             return state_holder["state"]
 
     controller = SimpleNamespace(
+        _weekly_charge_mgr=SimpleNamespace(is_active=lambda: False),
         is_charge_blocked=lambda: False,
         get_charge_blockers=dict,
         hass=SimpleNamespace(states=_States()),

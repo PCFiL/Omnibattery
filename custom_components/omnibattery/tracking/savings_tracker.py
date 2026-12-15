@@ -85,6 +85,17 @@ def _stamp(value: Any, tz: Any = PARIS) -> float | None:
         return None
 
 
+def _observed_power(data: dict, times: dict, field: str, now_ts: float) -> float | None:
+    """Read one fresh measurement using the shared timestamp of this sample."""
+    observed = times.get(field)
+    if not isinstance(observed, datetime) or observed.tzinfo is None:
+        return None
+    stamp = _stamp(observed)
+    if stamp is None or not -5.0 <= now_ts - stamp <= _MAX_POWER_AGE_S:
+        return None
+    return _finite(data.get(field))
+
+
 def _now() -> datetime:
     return dt_util.utcnow().astimezone(PARIS)
 
@@ -484,6 +495,7 @@ class SavingsTracker:
         return total, tuple(sorted(identities))
 
     def _battery_power(self, now: datetime) -> tuple[float | None, tuple]:
+        now_ts = now.timestamp()
         total, sources = 0.0, []
         readonly, managed, dc = [], [], []
         missing = False
@@ -497,18 +509,13 @@ class SavingsTracker:
                 readonly.append(name)
                 continue
             managed.append(name)
-            if has_connected_mppt_pv(coordinator) or getattr(capabilities, "has_solar_telemetry", False):
+            has_pv = has_connected_mppt_pv(coordinator) or getattr(capabilities, "has_solar_telemetry", False)
+            if has_pv:
                 dc.append(name)
             data = getattr(coordinator, "data", None) or {}
             times = getattr(coordinator, "_key_update_times", {}) or {}
 
-            def observed_power(field: str) -> float | None:
-                number, observed = _finite(data.get(field)), times.get(field)
-                stamp = _stamp(observed) if isinstance(observed, datetime) and observed.tzinfo is not None else None
-                age = now.timestamp() - stamp if stamp is not None else None
-                return number if number is not None and age is not None and -5.0 <= age <= _MAX_POWER_AGE_S else None
-
-            backup = observed_power("ac_offgrid_power")
+            backup = _observed_power(data, times, "ac_offgrid_power", now_ts)
             armed = (
                 _finite(data.get("grid_off_mode")) in (0.0, 1.0)
                 or _finite(data.get("backup_function")) == 0.0
@@ -524,10 +531,10 @@ class SavingsTracker:
                 self._backup_reason = "backup_power_unavailable"
                 missing = True
 
-            if name in dc:
-                pv = observed_power("solar_power")
+            if has_pv:
+                pv = _observed_power(data, times, "solar_power", now_ts)
                 if pv is None:
-                    channels = [observed_power(f"mppt{number}_power") for number in range(1, 5)]
+                    channels = [_observed_power(data, times, f"mppt{number}_power", now_ts) for number in range(1, 5)]
                     if all(value is not None and value >= 0 for value in channels):
                         pv = sum(channels)
                 if pv is None or pv < 0:
@@ -539,7 +546,7 @@ class SavingsTracker:
             value = None
             if getattr(coordinator, "is_available", False):
                 for field, sign in ((DELIVERED_AC_POWER_KEY, -1.0), ("ac_power", 1.0)):
-                    number = observed_power(field)
+                    number = _observed_power(data, times, field, now_ts)
                     if number is not None:
                         value = number * sign
                         break
@@ -591,6 +598,8 @@ class SavingsTracker:
     def _set_timezone(self, current: datetime) -> None:
         """Close the old scope; historical months keep their original dates."""
         configured = getattr(getattr(self._hass, "config", None), "time_zone", None)
+        if configured and configured == getattr(self._timezone, "key", None):
+            return
         zone = dt_util.get_time_zone(configured) if configured else dt_util.DEFAULT_TIME_ZONE
         zone = zone or timezone.utc
         if str(zone) == str(self._timezone):

@@ -1,5 +1,34 @@
 # Changelog
 
+## [1.6.16] - 2026-12-15
+
+### Weekly charge and telemetry
+
+- Count a BMS refusal only within ±10 W of idle under an active charge command
+  and the existing SOC, standby, sample count and timing conditions. Reject
+  incomplete or non-finite Zendure power readings and invalid temperatures.
+- Keep a scheduled full charge open for a disconnected phase until the battery
+  returns or the window ends. Reconfirm its ceiling without rewriting peers.
+  A one-shot charge covers responding batteries and leaves offline hysteresis alone.
+- Expose the temperature limit state and per-battery thermal factors in the panel
+  and Home Assistant, adapted from upstream #924. Keep live sample details
+  out of Recorder. The existing switch still controls thermal limiting.
+
+### Time, accounting and validation
+
+- Adapt #898 and #932 to Home Assistant local time while retaining the fork's
+  Paris clock for scheduled predictive charging. Align overnight operation
+  windows in control, hourly balance and diagnostics. Expire the price cache
+  at the first closing slot, including shorter intervals.
+- Prevent a shutdown between midnight and the first poll from restoring the
+  previous day's energy into the new day. Reuse sample timestamps in savings
+  calculations and avoid redundant time zone resolution.
+- Repair the isolated phase recovery runner and outdated test fixtures.
+  Verify SolarFlow 800 Pro 2 detection with the existing 800 Pro profile (#995).
+  Configuration version 16, existing entity IDs and dependencies are unchanged.
+
+See the [audit report (French)](site-docs/audit-1.6.16.md).
+
 ## [1.6.15] - 2026-12-14
 
 ### Weekly solar outlook and measured energy cost estimates

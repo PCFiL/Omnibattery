@@ -153,6 +153,7 @@ def test_capabilities_power_envelope():
     ("SolarFlow800", ZENDURE_MODEL_SOLARFLOW_800),
     ("SolarFlow 800 Plus", ZENDURE_MODEL_SOLARFLOW_800_PLUS),
     ("ZDSF800PRO", ZENDURE_MODEL_SOLARFLOW_800_PRO),
+    ("SolarFlow 800 Pro 2", ZENDURE_MODEL_SOLARFLOW_800_PRO),  # upstream #995
 ])
 def test_detect_model_identifies_each_supported_solarflow_800(product, model):
     assert detect_model(product) == model
@@ -412,19 +413,18 @@ async def test_read_telemetry_maps_properties_to_keys():
 
 
 async def test_read_telemetry_returns_raw_centi_units_for_coordinator_scaling():
-    # Driver returns raw device values under the reused Marstek keys; the
-    # coordinator applies the ×0.01 scale from the entity definition (same path
-    # as Marstek register sensors). Scaling in the driver would double it.
+    # The coordinator scales the voltage. Temperature needs the absolute
+    # zero offset and is already converted by the driver.
     snap = await _driver(session=_session(get_data=_REPORT)).read_telemetry()
-    assert snap["internal_temperature"] == 3035  # hyperTmp raw (→30.35 °C scaled)
+    assert snap["internal_temperature"] == 30.4  # (3035 - 2731) / 10
     assert snap["battery_voltage"] == 5010        # BatVolt raw (→50.10 V scaled)
 
 
 def test_centi_scaled_keys_carry_scale_for_coordinator():
     by_key = {d["key"]: d for d in _driver().sensor_definitions}
-    for k in ("internal_temperature", "battery_voltage",
-              "max_cell_voltage", "min_cell_voltage"):
+    for k in ("battery_voltage", "max_cell_voltage", "min_cell_voltage"):
         assert by_key[k]["scale"] == 0.01
+    assert by_key["internal_temperature"]["scale"] == 1
 
 
 async def test_read_telemetry_maps_grid_off_mode():
@@ -556,6 +556,7 @@ async def test_read_telemetry_key_filter():
     assert {"battery_soc", "battery_power"} <= set(snap)
     extras = set(snap) - {
         "battery_soc", "battery_power", "max_charge_power", "ac_delivered_power",
+        "battery_total_energy",
     }
     assert all(re.match(r"pack\d+_", k) for k in extras)
 
@@ -574,7 +575,7 @@ async def test_read_telemetry_emits_per_pack_keys():
     assert snap["pack1_voltage"] == 50.05          # totalVol / 100
     assert snap["pack1_max_cell_voltage"] == 3.34  # maxVol / 100
     assert snap["pack1_min_cell_voltage"] == 3.33
-    assert snap["pack1_temperature"] == 30.11      # maxTemp / 100
+    assert snap["pack1_temperature"] == 28.0       # (maxTemp - 2731) / 10
     assert snap["pack1_power"] == 120
     assert snap["pack1_sn"] == "PK1"
     assert snap["pack1_model"] == 500              # packType
@@ -943,3 +944,31 @@ async def test_probe_returns_false_on_exception(monkeypatch):
         MagicMock(return_value=fake),
     )
     assert await ZendureLocalDriver.probe("192.168.1.100") == (False, None)
+
+
+@pytest.mark.parametrize("bad", [None, "n/a", False, float("nan"), float("inf"), -1])
+@pytest.mark.parametrize("field", ["outputPackPower", "packInputPower", "gridInputPower", "outputHomePower"])
+async def test_partial_or_malformed_power_is_not_an_idle_measurement(field, bad):
+    props = dict(_REPORT["properties"])
+    if bad is None:
+        del props[field]
+    else:
+        props[field] = bad
+    snapshot = await _driver(session=_session(get_data={"properties": props})).read_telemetry()
+    if field in ("outputPackPower", "packInputPower"):
+        assert snapshot["battery_power"] is None
+        assert snapshot["ac_delivered_power"] == -50
+    else:
+        assert snapshot["battery_power"] == 50
+        assert snapshot["ac_delivered_power"] is None
+
+
+@pytest.mark.parametrize("bad", ["n/a", True, float("nan"), float("-inf")])
+async def test_bad_temperature_does_not_discard_the_rest_of_a_report(bad):
+    props = dict(_REPORT["properties"], hyperTmp=bad)
+    report = {"properties": props, "packData": [{"maxTemp": bad}]}
+    snapshot = await _driver(session=_session(get_data=report)).read_telemetry()
+    assert snapshot["internal_temperature"] is None
+    assert snapshot["pack1_temperature"] is None
+    assert snapshot["battery_soc"] == 80
+    assert snapshot["ac_delivered_power"] == -50

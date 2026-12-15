@@ -12,9 +12,11 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.helpers.restore_state import RestoreEntity
 
+from .infra.clock import local_now
 from .const import (
     DOMAIN,
     CONF_CAPACITY_PROTECTION_ENABLED,
+    CONF_ENABLE_TEMP_CHARGE_LIMIT,
     CONF_ENABLE_PREDICTIVE_CHARGING,
     PREDICTIVE_MODE_DYNAMIC_PRICING,
 )
@@ -57,6 +59,9 @@ async def async_setup_entry(
     # Add capacity protection status sensor (system-level, when configured, regardless of enabled state)
     if controller and CONF_CAPACITY_PROTECTION_ENABLED in entry.data:
         entities.append(CapacityProtectionStatusSensor(hass, entry, controller))
+
+    if controller and CONF_ENABLE_TEMP_CHARGE_LIMIT in entry.data:
+        entities.append(TemperatureChargeLimitStatusSensor(hass, entry, controller))
 
     async_add_entities(entities)
 
@@ -351,6 +356,85 @@ class DischargeReserveSensor(BinarySensorEntity):
         }
 
 
+class TemperatureChargeLimitStatusSensor(BinarySensorEntity):
+    """On while a battery's charge power is derated by its temperature.
+
+    Report the thermal curve percentage before other limits and driver
+    minimums. A missing reading cannot rule out a thermal restriction. A
+    known restriction still takes priority over an unknown peer.
+    """
+
+    # #990: live temperatures change every poll.
+    _unrecorded_attributes = frozenset({"batteries", "hottest_temperature"})
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, controller) -> None:
+        self.hass = hass
+        self.entry = entry
+        self.controller = controller
+        self._attr_has_entity_name = True
+        self._attr_translation_key = "temperature_charge_limit_status"
+        self._attr_unique_id = f"{SYSTEM_UNIQUE_ID_PREFIX}temperature_charge_limit_status"
+        self.entity_id = system_entity_id("binary_sensor", "temperature_charge_limit_status")
+        self._attr_device_class = "running"
+        self._attr_icon = "mdi:thermometer-alert"
+        self._attr_should_poll = True
+        self._attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def _status(self) -> dict:
+        manager = getattr(self.controller, "_temp_limit_mgr", None)
+        return manager.get_status() if manager is not None else {}
+
+    @property
+    def is_on(self) -> bool | None:
+        if not self.controller.temp_charge_limit_enabled:
+            return False
+        readings = self._status().values()
+        if any(battery["derating"] for battery in readings):
+            return True
+        if not readings or any(battery["internal_temperature"] is None for battery in readings):
+            return None
+        return False
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        status = self._status()
+        enabled = bool(getattr(self.controller, "temp_charge_limit_enabled", False))
+        batteries = {}
+        hottest, hottest_temp = None, None
+        for name, battery in status.items():
+            temp = battery["internal_temperature"]
+            percent = 100.0
+            if enabled:
+                percent = round(battery["derate_factor"] * 100, 1) if temp is not None else None
+            batteries[name] = {
+                "derate_pct": percent,
+                "internal_temperature": temp,
+                "derating": bool(battery.get("derating")),
+            }
+            if temp is not None and (hottest_temp is None or temp > hottest_temp):
+                hottest, hottest_temp = name, temp
+        first = next(iter(status.values()), {})
+        return {
+            "enabled": enabled,
+            "limit_c": first.get("limit_c"),
+            "band_c": first.get("band_c"),
+            "floor_pct": first.get("floor_pct"),
+            "discharge_derated_too": bool(first.get("apply_discharge")),
+            "hottest_battery": hottest,
+            "hottest_temperature": hottest_temp,
+            "batteries": batteries,
+        }
+
+    @property
+    def device_info(self):
+        return {
+            "identifiers": {(DOMAIN, "marstek_venus_system")},
+            "name": "Omnibattery System",
+            "manufacturer": "Omnibattery",
+            "model": "Multi-Battery System",
+        }
+
+
 class CurtailmentStatusSensor(BinarySensorEntity):
     """Diagnostic state for the dynamic-pricing smart pre-discharge planner."""
 
@@ -431,7 +515,7 @@ class CurtailmentStatusSensor(BinarySensorEntity):
         }
         if plan is None:
             return attrs
-        now = datetime.now()
+        now = local_now()
         next_window = next(
             (slot.start.isoformat() for slot in plan.risk_slots if slot.end > now),
             None,
@@ -867,7 +951,7 @@ class PredictiveChargingStatusSensor(BinarySensorEntity):
             try:
                 forecast = read_solar_forecast_kwh(self.hass, self.controller)
                 if forecast is not None:
-                    now = datetime.now()
+                    now = local_now()
                     remaining = self.controller._pricing_mgr._remaining_solar_today_kwh(now)
                     attrs["remaining_solar_kwh"] = round(max(0.0, float(remaining)), 2)
             except (AttributeError, TypeError, ValueError):

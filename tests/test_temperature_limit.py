@@ -243,3 +243,15 @@ def test_hook_discharge_derates_when_opted_in():
     coord = _Coord(data={"internal_temperature": 45})
     coord.max_discharge_power = 2500
     assert _limit(_ctrl_self(apply_discharge=True), coord, False) == 1750
+
+
+@pytest.mark.parametrize("value", [float("nan"), "NaN", "inf", float("-inf"), True, "n/a"])
+def test_unusable_temperature_follows_missing_reading_policy(value):
+    coord = _Coord(data={"internal_temperature": value})
+    manager = _mgr(coords=[coord], apply_discharge=True)
+    assert manager.apply_temperature_limit(coord, CEIL) == CEIL
+    assert manager.apply_discharge_limit(coord, CEIL) == CEIL
+    status = manager.get_status()[coord.name]
+    assert status["internal_temperature"] is None
+    assert status["derate_factor"] == 1.0
+    assert not status["derating"]

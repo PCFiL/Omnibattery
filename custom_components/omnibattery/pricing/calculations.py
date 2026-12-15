@@ -10,6 +10,7 @@ import logging
 import math
 from datetime import datetime, timedelta
 
+from ..infra.clock import local_now
 from . import PriceSlot
 from ..const import (
     CHARGE_EFFICIENCY,
@@ -199,10 +200,10 @@ def parse_pvpc_prices(attrs: dict) -> list:
     once PVPC publishes them (around 20:00).
     Returns list[PriceSlot] in local time.
     """
-    from datetime import date as _date, time as _time
+    from datetime import time as _time
 
     slots = []
-    today = _date.today()
+    today = local_now().date()
     for prefix, target_date in (
         ("price_", today),
         ("price_next_day_", today + timedelta(days=1)),
@@ -1030,7 +1031,7 @@ def effective_charge_ceilings(
     estimate needs are by definition above the static ceiling.
     """
     if now is None:
-        now = datetime.now()
+        now = local_now()
     future_slots = [s for s in slots if s.end > now]
 
     arb = slot_arbitrage_ceilings(
@@ -1082,7 +1083,7 @@ def select_cheapest_hours(
         Sorted (by start time) list of selected PriceSlot
     """
     if now is None:
-        now = datetime.now()
+        now = local_now()
 
     # Remove past slots
     future_slots = [s for s in slots if s.end > now]
@@ -1145,7 +1146,7 @@ def select_cheapest_slots_by_duration(
     granularity.  The threshold comparison is inclusive.
     """
     if now is None:
-        now = datetime.now()
+        now = local_now()
     if hours_needed <= 0:
         return []
 

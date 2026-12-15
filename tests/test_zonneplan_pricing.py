@@ -1,4 +1,5 @@
 """Zonneplan provider contract and downstream pricing regression tests."""
+import asyncio
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -111,6 +112,9 @@ def test_independent_export_curve_uses_shared_dispatch(
         price_integration_type="zonneplan", price_sensor="sensor.import",
         export_price_sensor="sensor.export", export_price_integration_type=explicit_export_type,
         zonneplan_export_bonus_enabled=bonus_enabled,
+        _consumption_tracker=SimpleNamespace(
+            calculate_sunrise=lambda day: 7, calculate_sunset=lambda day: 19,
+        ),
         _price_data_status="ok",
     )
     states = {
@@ -118,7 +122,12 @@ def test_independent_export_curve_uses_shared_dispatch(
         "sensor.export": SimpleNamespace(state="0.1", attributes={"forecast": [entry(amount=1000000)]}),
     }
     manager = PricingManager(SimpleNamespace(states=SimpleNamespace(get=states.get)), controller)
-    assert manager.get_future_export_price_slots(datetime(2999, 1, 2))[0].price == expected_export_price
+    # No bonus can be inferred from a tax-inclusive price alone.
+    end = datetime(2999, 1, 2)
+    assert manager.get_future_export_price_slots(end)[0].price == 0.1
+    states["sensor.export"].attributes["forecast"][0]["price_tax_excluded"] = {"amount": 800000}
+    assert manager.get_future_export_price_slots(end)[0].price == pytest.approx(expected_export_price)
+    assert manager.get_future_export_price_slots(end, solar_bonus=False)[0].price == 0.1
     assert controller._price_data_status == "ok"
     assert manager.get_future_price_slots(datetime(2999, 1, 2))[0].price == pytest.approx(0.3579015)
 
@@ -167,6 +176,7 @@ async def test_zonneplan_export_bonus_shown_before_zonneplan_is_saved(options):
     flow = OptionsFlowHandler(config_entry) if options else MarstekVenusConfigFlow()
     flow.handler = "test"
     flow.hass = SimpleNamespace(
+        async_create_task=lambda coro, name: asyncio.create_task(coro, name=name),
         config_entries=SimpleNamespace(async_get_known_entry=lambda _: config_entry),
         states=SimpleNamespace(get=lambda _: None),
     )
@@ -216,6 +226,7 @@ async def test_switching_export_provider_keeps_selection_after_validation_error(
         ),
     }
     flow.hass = SimpleNamespace(
+        async_create_task=lambda coro, name: asyncio.create_task(coro, name=name),
         config_entries=SimpleNamespace(
             async_get_known_entry=lambda _: config_entry,
         ),
@@ -274,6 +285,7 @@ async def test_setup_and_options_validate_and_save_zonneplan(options, valid, bon
         flow.config_data["price_integration_type"] = "zonneplan"
     flow.handler = "test"
     flow.hass = SimpleNamespace(
+        async_create_task=lambda coro, name: asyncio.create_task(coro, name=name),
         config_entries=SimpleNamespace(
             async_get_known_entry=lambda _: config_entry,
             async_update_entry=lambda *args, **kwargs: None,

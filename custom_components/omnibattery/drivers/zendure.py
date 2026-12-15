@@ -203,9 +203,25 @@ _DECIPERCENT_KEYS = frozenset({"soc_set", "min_soc"})
 _REMAIN_TIME_SENTINEL = 59940
 
 
-def _decikelvin_to_c(raw: float) -> float:
-    """zenSDK temperatures (hyperTmp, packData[].maxTemp) are deci-Kelvin (#566)."""
-    return round((raw - 2731) / 10, 1)
+def _signed_power(charge, discharge) -> float | None:
+    """Use a complete, finite pair. Missing telemetry cannot prove idle."""
+    for value in (charge, discharge):
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or value < 0 or not math.isfinite(value)):
+            return None
+    return charge - discharge
+
+
+def _decikelvin_to_c(raw: float) -> float | None:
+    """Convert valid zenSDK deci-Kelvin temperatures, including pack readings."""
+    if isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return round((value - 2731) / 10, 1) if math.isfinite(value) else None
+
 
 # Per-pack telemetry from packData[] is exposed as `pack{N}_{suffix}` logical
 # keys (N is 1-based). They are not in SENSOR_DEFINITIONS — the platform builds
@@ -779,9 +795,9 @@ class ZendureLocalDriver(BatteryDriver):
                 snapshot[prefix + "state"] = pack["state"]
 
         # Synthesise signed battery_power: +charge / −discharge.
-        pack_in = props.get("packInputPower", 0)
-        out_pack = props.get("outputPackPower", 0)
-        snapshot["battery_power"] = out_pack - pack_in
+        snapshot["battery_power"] = _signed_power(
+            props.get("outputPackPower"), props.get("packInputPower")
+        )
 
         # battery_power is cell-side: on a unit with PV on its own DC bus it reads
         # "charging" from the sun with nothing crossing the AC port, so consumers
@@ -790,15 +806,9 @@ class ZendureLocalDriver(BatteryDriver):
         # Both terms are required: a limit is a command, not a measurement. None
         # on an incomplete report, because coordinator.data is merged and never
         # expires — omitting would leave the previous reading standing as fresh.
-        ac_out = props.get("outputHomePower")
-        ac_in = props.get("gridInputPower")
-        if all(
-            isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
-            for v in (ac_out, ac_in)
-        ):
-            snapshot[DELIVERED_AC_POWER_KEY] = ac_in - ac_out
-        else:
-            snapshot[DELIVERED_AC_POWER_KEY] = None
+        snapshot[DELIVERED_AC_POWER_KEY] = _signed_power(
+            props.get("gridInputPower"), props.get("outputHomePower")
+        )
         return snapshot
 
     def _update_model_from_product(self, product: str | None) -> None:

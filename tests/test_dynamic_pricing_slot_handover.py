@@ -56,8 +56,8 @@ def clock(monkeypatch):
         def now(cls, tz=None):
             return cls.value
 
-    monkeypatch.setattr(engine_module, "datetime", _Clock)
-    monkeypatch.setattr(omnibattery_module, "datetime", _Clock)
+    monkeypatch.setattr(engine_module, "local_now", _Clock.now)
+    monkeypatch.setattr(omnibattery_module, "local_now", _Clock.now)
     return _Clock
 
 
@@ -220,7 +220,7 @@ def _manager(ctrl, balance=None) -> PricingManager:
         (
             slot.price
             for slot in schedule.selected_slots
-            if slot.start <= engine_module.datetime.now() < slot.end
+            if slot.start <= engine_module.local_now() < slot.end
         ),
         0.30,
     )

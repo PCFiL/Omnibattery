@@ -67,8 +67,8 @@ _BMS_CUTOFF_REQUIRED_CYCLES = NORMAL_BALANCE_RECAL_CUTOFF_CYCLES
 _BMS_CUTOFF_CONFIRM_S = 10
 
 
-def _outlook_number(value: Any, *, minimum: float = 0.0) -> float | None:
-    """Keep unknown telemetry distinct from a measured zero in the outlook."""
+def _finite_number(value: Any, *, minimum: float = 0.0) -> float | None:
+    """Keep missing, malformed and non-finite readings distinct from zero."""
     if isinstance(value, bool):
         return None
     try:
@@ -220,7 +220,7 @@ class WeeklyFullChargeManager:
         first_refusal_at = self.__dict__.setdefault("_bms_cutoff_first_at", {})
         now = monotonic()
         for c in ctrl.coordinators:
-            commanded = getattr(c, "commanded_charge_power", 0) or 0
+            commanded = _finite_number(getattr(c, "commanded_charge_power", 0)) or 0
             if commanded > _BMS_CUTOFF_POWER_W:
                 charge_commanded_at.setdefault(c.name, now)
             else:
@@ -229,10 +229,12 @@ class WeeklyFullChargeManager:
                 # Another controller owns the battery. Freeze its cutoff
                 # evidence so weekly charge cannot classify or reconfigure it.
                 continue
-            if not c.data:
-                self._bms_cutoff_counts[c.name] = 0
+            soc = _finite_number((c.data or {}).get("battery_soc"))
+            if not getattr(c, "is_available", True) or soc is None or soc > 100:
+                accept_counts.pop(c.name, None)
+                if not self.is_bms_cutoff_confirmed(c):
+                    self._bms_cutoff_counts[c.name] = 0
                 continue
-            soc = c.data.get("battery_soc", 0)
             # Also arm the counter when cells are in the top taper zone regardless
             # of SOC — handles BMS coulomb drift where the BMS cuts at ~3.65 V but
             # reports e.g. 95-98% SOC. Not gated on weekly charge: an everyday BMS
@@ -246,7 +248,16 @@ class WeeklyFullChargeManager:
             vmax = control_vmax(c)
             in_taper_zone = vmax is not None and vmax >= NORMAL_BALANCE_TAPER_CELL_VOLTAGE
             if soc >= 99 or in_taper_zone:
-                power = c.data.get("battery_power", None)
+                # Signed battery power is positive on charge. A discharge is
+                # not an idle BMS, especially on Zendure without inverter_state.
+                # Break provisional evidence, preserving an already confirmed
+                # cutoff until normal hysteresis / sustained acceptance.
+                power = _finite_number(c.data.get("battery_power"), minimum=-_BMS_CUTOFF_POWER_W)
+                if power is None:
+                    accept_counts.pop(c.name, None)
+                    if not self.is_bms_cutoff_confirmed(c):
+                        self._bms_cutoff_counts[c.name] = 0
+                    continue
                 inv_state = c.data.get("inverter_state", None)
                 is_zendure = getattr(c, "brand", None) == "zendure"
                 # A real top-of-charge cutoff only counts when we are actually
@@ -258,8 +269,7 @@ class WeeklyFullChargeManager:
                 # separates a real BMS cut from "nobody asked it to charge", and
                 # stops an idle battery from racking up cutoff cycles forever.
                 cutoff = (
-                    power is not None
-                    and commanded > _BMS_CUTOFF_POWER_W
+                    commanded > _BMS_CUTOFF_POWER_W
                     and power <= _BMS_CUTOFF_POWER_W
                     and (
                         inv_state == _INVERTER_STATE_STANDBY
@@ -299,7 +309,7 @@ class WeeklyFullChargeManager:
                             "Standby while commanded to charge)",
                             c.name, soc, count, refusing_s, _BMS_CUTOFF_POWER_W,
                         )
-                elif power is not None and power > _BMS_CUTOFF_POWER_W:
+                elif power > _BMS_CUTOFF_POWER_W:
                     # Battery is accepting charge → genuinely not full, but only
                     # once acceptance is sustained. A BMS that flaps Charge ↔
                     # Standby every few seconds at its cutoff (v3 at 88% with
@@ -350,12 +360,14 @@ class WeeklyFullChargeManager:
         """
         if self._other_owner(coordinator):
             return False
-        if not coordinator.data:
+        if not getattr(coordinator, "is_available", True) or not coordinator.data:
             return False
         # The least full pack decides on a coupled-pack battery: its aggregate
         # reaches 100% while a later pack is still filling (issue #350). Returns
         # the aggregate unchanged for every battery without per-pack telemetry.
-        soc = soc_vs_ceiling(coordinator, coordinator.data.get("battery_soc", 0))
+        soc = _finite_number(soc_vs_ceiling(coordinator, coordinator.data.get("battery_soc")))
+        if soc is None or soc > 100:
+            return False
         top_charge_manager = getattr(self._controller, "_max_soc_mgr", None)
         prepare_retry = getattr(top_charge_manager, "prepare_bms_cutoff_retry", None)
         if prepare_retry is not None:
@@ -413,11 +425,8 @@ class WeeklyFullChargeManager:
             # 100% against a lower hardware limit. handle_registers retries
             # this battery while confirmed/software-only peers can charge.
             return False
-        try:
-            soc = float(coordinator.data.get("battery_soc"))
-        except (TypeError, ValueError):
-            return False
-        if not isfinite(soc) or not 0 <= soc <= 100:
+        soc = _finite_number(coordinator.data.get("battery_soc"))
+        if soc is None or soc > 100:
             return False
         holds = self.__dict__.setdefault("_hold_state", {})
         hold = holds.get(coordinator.name)
@@ -691,11 +700,11 @@ class WeeklyFullChargeManager:
                 result["excluded_batteries"].append(name)
                 continue
             values = getattr(coordinator, "data", None) or {}
-            soc = _outlook_number(values.get("battery_soc"))
-            capacity = _outlook_number(values.get("battery_total_energy"))
+            soc = _finite_number(values.get("battery_soc"))
+            capacity = _finite_number(values.get("battery_total_energy"))
             pack_keys = [key for key in values if key.startswith("battery_soc_pack_")]
             packs_valid = all(
-                (value := _outlook_number(values[key])) is not None and value <= 100
+                (value := _finite_number(values[key])) is not None and value <= 100
                 for key in pack_keys
             )
             soc_fresh = _outlook_soc_fresh(coordinator, ["battery_soc", *pack_keys], now)
@@ -758,7 +767,7 @@ class WeeklyFullChargeManager:
         if callable(predict):
             try:
                 demand = predict(now, deadline, fallback="legacy_daily")
-                consumption = _outlook_number(demand.energy_kwh)
+                consumption = _finite_number(demand.energy_kwh)
                 if consumption is not None:
                     result.update(
                         consumption_kwh=round(consumption, 3),
@@ -1115,11 +1124,19 @@ class WeeklyFullChargeManager:
         # in-memory _cutoff_applied_names set starts empty on every restart, so the
         # persisted original SOC can be retained while 100% is re-applied.
         applied_names = getattr(self, "_cutoff_applied_names", set())
+        # Do not keep reconfiguring healthy phases while a peer is offline.
+        # Its name becomes pending automatically on the first successful poll.
+        online = [
+            c for c in automatic_batteries if getattr(c, "is_available", True) and c.data
+        ]
+        # A disconnected unit may reboot with its configured SOC ceiling.
+        applied_names.difference_update(
+            c.name for c in automatic_batteries if not getattr(c, "is_available", True) or not c.data
+        )
+        if not online:
+            return
         pending_hardware = {
-            coordinator.name
-            for coordinator in ctrl.coordinators
-            if not self._other_owner(coordinator)
-            and coordinator.capabilities.hardware_soc_cutoff
+            c.name for c in online if c.capabilities.hardware_soc_cutoff
         }
         need_write = (
             not ctrl.weekly_full_charge_registers_written
@@ -1135,6 +1152,10 @@ class WeeklyFullChargeManager:
             for coordinator in ctrl.coordinators:
                 if self._other_owner(coordinator):
                     applied_names.discard(coordinator.name)
+                    continue
+                if not getattr(coordinator, "is_available", True) or not coordinator.data:
+                    continue
+                if is_restart_reapply and coordinator.name in applied_names:
                     continue
 
                 if not coordinator.capabilities.hardware_soc_cutoff:
@@ -1188,21 +1209,12 @@ class WeeklyFullChargeManager:
         if hasattr(ctrl, "_normal_balance_reset_if_new_day"):
             ctrl._normal_balance_reset_if_new_day()
 
-        # Completion: when every battery has reached the taper zone (top voltage
-        # seen latch) or has a hardware/BMS full signal.  The 60-second delta-V
-        # measurement in MaxSocChargeManager.handle_measurement continues as a
-        # diagnostic but no longer gates completion.
-        batteries_with_data = [
-            c
-            for c in ctrl.coordinators
-            if c.data
-            and not self._other_owner(c)
-        ]
-        requests = {c.name: self.charge_requested(c) for c in batteries_with_data}
-        all_batteries_full = bool(batteries_with_data) and all(
-            self.is_battery_full(c)
-            for c in batteries_with_data
-        )
+        # A scheduled run must never declare the fleet full on stale data
+        # or because a phase has disappeared. One-shot requests still finish
+        # with the responding batteries instead of waiting indefinitely.
+        requests = {c.name: self.charge_requested(c) for c in online}
+        participants = online if ctrl._force_full_charge else automatic_batteries
+        all_batteries_full = all(self.is_battery_full(c) for c in participants)
 
         ctrl._weekly_charge_status["batteries"] = {
             c.name: {
@@ -1244,7 +1256,7 @@ class WeeklyFullChargeManager:
             if self._other_owner(coordinator):
                 continue
             data = coordinator.data or {}
-            soc = data.get("battery_soc")
+            soc = _finite_number(data.get("battery_soc")) if getattr(coordinator, "is_available", True) else None
             bms_cutoff_confirmed = self.is_battery_full(coordinator)
             if not one_shot and soc is not None and bms_cutoff_confirmed:
                 self._set_hold_state(coordinator.name, float(soc), False)
@@ -1352,7 +1364,9 @@ class WeeklyFullChargeManager:
         # The scheduled owner has its own persisted maintenance latch. Only a
         # one-shot charge hands back to normal configured-ceiling hysteresis.
         for coordinator in ctrl.coordinators if one_shot else ():
-            if self._other_owner(coordinator):
+            if (self._other_owner(coordinator)
+                    or not getattr(coordinator, "is_available", True)
+                    or not coordinator.data):
                 continue
             if coordinator.enable_charge_hysteresis:
                 coordinator._hysteresis_active = True

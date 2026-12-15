@@ -195,16 +195,22 @@ def test_in_slot_false_when_no_schedule():
 
 
 def test_in_slot_true_when_now_inside_a_slot():
-    now = datetime.now()
+    now = pricing_engine.local_now()
     slot = PriceSlot(start=now - timedelta(minutes=30), end=now + timedelta(minutes=30), price=0.1)
-    ctrl = _controller(_dynamic_pricing_schedule=_schedule([slot]))
+    ctrl = _controller(
+        predictive_charging_mode=PREDICTIVE_MODE_DYNAMIC_PRICING,
+        _dynamic_pricing_schedule=_schedule([slot]),
+    )
     assert _mgr(ctrl).is_in_dynamic_pricing_slot() is True
 
 
 def test_in_slot_false_when_slot_in_the_past():
-    now = datetime.now()
+    now = pricing_engine.local_now()
     slot = PriceSlot(start=now - timedelta(hours=2), end=now - timedelta(hours=1), price=0.1)
-    ctrl = _controller(_dynamic_pricing_schedule=_schedule([slot]))
+    ctrl = _controller(
+        predictive_charging_mode=PREDICTIVE_MODE_DYNAMIC_PRICING,
+        _dynamic_pricing_schedule=_schedule([slot]),
+    )
     assert _mgr(ctrl).is_in_dynamic_pricing_slot() is False
 
 
@@ -459,7 +465,9 @@ def _claim_ctrl(reference, current, **overrides):
 def _claim_mgr(ctrl, remaining_solar=12.0):
     """Manager whose live remaining-solar read is stubbed out."""
     manager = _mgr(ctrl)
-    manager._remaining_solar_today_kwh = lambda _now: remaining_solar
+    manager._read_remaining_solar_input = lambda **_kwargs: SimpleNamespace(
+        remaining_kwh=remaining_solar
+    )
     return manager
 
 
@@ -993,6 +1001,13 @@ def test_price_publication_reeval_never_runs_outside_dynamic_pricing_mode():
         _balance_monitor=None,
         _pricing_mgr=SimpleNamespace(maybe_check_price_data_health=lambda: None),
         manual_mode_enabled=False,
+        ev_charging_pause_enabled=False,
+        _refresh_tempo_control_state=lambda: None,
+        _reconcile_tempo_hardware_cutoffs=_async_noop,
+        _sync_full_charge_handoff=lambda: None,
+        _apply_dead_meter_fallback=_async_false,
+        _handle_tempo_grid_charge=_async_false,
+        _handle_weekly_grid_charge=_async_false,
         _weekly_charge_mgr=SimpleNamespace(handle_registers=_async_noop),
         _charge_delay_mgr=SimpleNamespace(handle_daily_reset_and_eval=lambda: None),
         _refresh_operation_blockers=lambda: None,
@@ -1247,7 +1262,7 @@ def test_evening_recharge_picks_informational_slots_on_price_and_arms_only_those
             return now
 
     monkeypatch.setattr(datetime_module, "datetime", FixedDateTime)
-    monkeypatch.setattr(pricing_engine.calculations, "datetime", FixedDateTime)
+    monkeypatch.setattr(pricing_engine.calculations, "local_now", FixedDateTime.now)
 
     def _slot(hour, price):
         start = now.replace(hour=hour, minute=0)
@@ -1458,7 +1473,7 @@ def test_pre_slot_reevaluation_uses_remaining_consumption_and_solar(monkeypatch)
         def now(cls, tz=None):
             return now
 
-    monkeypatch.setattr(pricing_engine, "datetime", FixedDateTime)
+    monkeypatch.setattr(pricing_engine, "local_now", FixedDateTime.now)
 
     async def get_average_consumption():
         return 20.0
@@ -1481,6 +1496,7 @@ def test_pre_slot_reevaluation_uses_remaining_consumption_and_solar(monkeypatch)
         slot_purposes={slot: "deficit"},
     )
     ctrl = _controller(
+        predictive_charging_mode=PREDICTIVE_MODE_DYNAMIC_PRICING,
         _dynamic_pricing_schedule=schedule,
         _dp_pre_evaluated_slots={},
         _dp_pre_evaluated_purposes={},
@@ -1518,7 +1534,7 @@ def test_midday_calendar_rebuild_uses_remaining_consumption_and_solar(monkeypatc
         def now(cls, tz=None):
             return now
 
-    monkeypatch.setattr(pricing_engine, "datetime", FixedDateTime)
+    monkeypatch.setattr(pricing_engine, "local_now", FixedDateTime.now)
 
     async def get_average_consumption():
         return 5.8
@@ -1726,7 +1742,7 @@ def test_startup_rebuild_uses_remaining_horizon(monkeypatch):
     async def no_sleep(_seconds):
         return None
 
-    monkeypatch.setattr(pricing_engine, "datetime", FixedDateTime)
+    monkeypatch.setattr(pricing_engine, "local_now", FixedDateTime.now)
     monkeypatch.setattr(pricing_engine.asyncio, "sleep", no_sleep)
     calls = []
 
@@ -1762,13 +1778,14 @@ def test_price_retry_uses_remaining_horizon(monkeypatch):
     async def no_op(*_args, **_kwargs):
         return None
 
-    monkeypatch.setattr(pricing_engine, "datetime", FixedDateTime)
+    monkeypatch.setattr(pricing_engine, "local_now", FixedDateTime.now)
     calls = []
 
     async def evaluate(**kwargs):
         calls.append(kwargs)
 
     ctrl = _controller(
+        predictive_charging_mode=PREDICTIVE_MODE_DYNAMIC_PRICING,
         _dynamic_pricing_evaluated_date=None,
         _dp_eval_retry_count=1,
     )
@@ -2237,7 +2254,7 @@ def test_dynamic_pricing_sizes_slots_from_planned_charge_not_full_deficit():
     async def no_op(*_args, **_kwargs):
         return None
 
-    start = datetime.now() + timedelta(hours=1)
+    start = pricing_engine.local_now() + timedelta(hours=1)
     slots = [
         PriceSlot(
             start=start + timedelta(minutes=15 * i),
@@ -2247,6 +2264,7 @@ def test_dynamic_pricing_sizes_slots_from_planned_charge_not_full_deficit():
         for i in range(18)
     ]
     ctrl = _controller(
+        predictive_charging_mode=PREDICTIVE_MODE_DYNAMIC_PRICING,
         _should_activate_grid_charging=should_charge,
         _last_decision_data=None,
         _dp_last_eval_soc=None,
@@ -2265,8 +2283,14 @@ def test_dynamic_pricing_sizes_slots_from_planned_charge_not_full_deficit():
         )
     )
 
-    assert ctrl._dynamic_pricing_schedule.hours_needed == 2.0
-    assert len(ctrl._dynamic_pricing_schedule.selected_slots) == 8
+    from custom_components.omnibattery.const import CHARGE_EFFICIENCY
+
+    # The grid carries the household load during charging (#785).
+    assert ctrl._dynamic_pricing_schedule.hours_needed == 1.5
+    assert len(ctrl._dynamic_pricing_schedule.selected_slots) == 6
+    assert ctrl._last_decision_data["planned_grid_charge_kwh"] == pytest.approx(
+        1.5808 * (1.2 * CHARGE_EFFICIENCY) / (1.2 * CHARGE_EFFICIENCY + 4.552857 / 24)
+    )
 
 
 # ----------------------------------------------------------------------
@@ -2418,7 +2442,7 @@ def test_official_nordpool_refresh_requests_today_and_selected_area(monkeypatch)
     import asyncio
     from homeassistant.util import dt as dt_util
 
-    now = datetime.now()
+    now = pricing_engine.local_now()
     services = _FakeNordPoolServices(
         {
             "ES": [
@@ -2441,6 +2465,7 @@ def test_official_nordpool_refresh_requests_today_and_selected_area(monkeypatch)
         lambda *_args: source[0],
     )
     ctrl = _controller(
+        predictive_charging_mode=PREDICTIVE_MODE_DYNAMIC_PRICING,
         price_sensor="sensor.nord_pool_es_current_price",
         _nordpool_price_slots=[],
         _nordpool_prices_fetched_at=None,
@@ -2450,7 +2475,11 @@ def test_official_nordpool_refresh_requests_today_and_selected_area(monkeypatch)
     asyncio.run(manager._maybe_refresh_nordpool_prices(force=True))
     asyncio.run(manager._maybe_refresh_nordpool_prices())
 
-    assert len(services.calls) == 1
+    # The second refresh uses the cache for both delivery days.
+    assert len(services.calls) == 2
+    assert services.calls[1][2] == {
+        **services.calls[0][2], "date": dt_util.now().date() + timedelta(days=1)
+    }
     domain, service, data = services.calls[0]
     assert (domain, service) == ("nordpool", "get_prices_for_date")
     assert data == {
@@ -2476,8 +2505,9 @@ def test_official_nordpool_refresh_requests_today_and_selected_area(monkeypatch)
     }
     asyncio.run(manager._maybe_refresh_nordpool_prices())
 
-    assert len(services.calls) == 2
-    assert services.calls[1][2]["areas"] == ["FR"]
+    assert len(services.calls) == 4
+    for i in (0, 1):
+        assert services.calls[i + 2][2] == {**services.calls[i][2], "areas": ["FR"]}
     assert ctrl._nordpool_price_slots[0].price == 0.2
 
 
@@ -2550,7 +2580,7 @@ def test_smart_predischarge_cleanup_removes_override_and_blockers():
 
 
 def test_smart_predischarge_runtime_starts_stops_and_protects_negative_window():
-    now = datetime.now()
+    now = pricing_engine.local_now()
     active_pre_slot = PreDischargeSlot(
         now - timedelta(minutes=1), now + timedelta(minutes=10), 0.40
     )
@@ -3173,7 +3203,7 @@ def test_price_horizon_uses_control_end_and_twelve_hour_extension(monkeypatch):
         def now(cls, tz=None):
             return now
 
-    monkeypatch.setattr(pricing_engine, "datetime", FixedDateTime)
+    monkeypatch.setattr(pricing_engine, "local_now", FixedDateTime.now)
     control_end = datetime(2026, 9, 20, 2, 0)
     captured = []
 
@@ -3186,6 +3216,7 @@ def test_price_horizon_uses_control_end_and_twelve_hour_extension(monkeypatch):
         }
 
     ctrl = _controller(
+        predictive_charging_mode=PREDICTIVE_MODE_DYNAMIC_PRICING,
         config_entry=SimpleNamespace(data={}, options={}),
         solar_forecast_sensor=None,
         _should_activate_grid_charging=no_charge,
@@ -3335,7 +3366,7 @@ def test_midnight_reset_retains_post_midnight_slots(monkeypatch):
         def now(cls, tz=None):
             return now
 
-    monkeypatch.setattr(pricing_engine, "datetime", FixedDateTime)
+    monkeypatch.setattr(pricing_engine, "local_now", FixedDateTime.now)
     expired = PriceSlot(now - timedelta(hours=2), now - timedelta(hours=1), 0.20)
     retained = PriceSlot(now + timedelta(minutes=20), now + timedelta(hours=1), 0.10)
     schedule = pricing_engine.DynamicPricingSchedule(
@@ -3349,6 +3380,7 @@ def test_midnight_reset_retains_post_midnight_slots(monkeypatch):
         slot_energy_targets_kwh={expired: 1.0, retained: 1.0},
     )
     ctrl = _controller(
+        predictive_charging_mode=PREDICTIVE_MODE_DYNAMIC_PRICING,
         _dynamic_pricing_schedule=schedule,
         _dynamic_pricing_evaluated_date=now.date() - timedelta(days=1),
         _dp_eval_retry_count=0,

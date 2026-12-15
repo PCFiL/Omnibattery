@@ -43,6 +43,7 @@ from homeassistant.util import dt as dt_util
 import voluptuous as vol
 from pymodbus.exceptions import ConnectionException
 
+from .infra.clock import local_now, operation_slot_matches
 from .const import (
     DOMAIN,
     NOTIFICATION_ID_PREFIX,
@@ -4031,40 +4032,6 @@ class ChargeDischargeController:
             return False
         return scope == bkey
 
-    @staticmethod
-    def _slot_time_matches(slot: dict, now_time) -> bool:
-        """Return True if the current local time falls within the slot's window.
-
-        Supports midnight crossing when start_time > end_time (e.g. 22:00–06:00).
-        """
-        from datetime import time as dt_time
-        try:
-            start = dt_time.fromisoformat(slot["start_time"])
-            end = dt_time.fromisoformat(slot["end_time"])
-        except Exception as e:
-            _LOGGER.error("Error parsing time slot: %s", e)
-            return False
-        if start <= end:
-            return start <= now_time <= end
-        # Midnight crossing: matches if outside the [end, start] gap.
-        return now_time >= start or now_time <= end
-
-    @staticmethod
-    def _slot_matches_local_datetime(slot: dict, now: datetime) -> bool:
-        """Match an operation window by its local starting weekday."""
-        from datetime import time as dt_time
-
-        current_time = now.time().replace(tzinfo=None)
-        if not ChargeDischargeController._slot_time_matches(slot, current_time):
-            return False
-        start = dt_time.fromisoformat(slot["start_time"])
-        end = dt_time.fromisoformat(slot["end_time"])
-        weekday = now.weekday()
-        if start > end and current_time <= end:
-            weekday = (weekday - 1) % 7
-        day_name = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[weekday]
-        return day_name in slot.get("days", [])
-
     def _is_time_slot_allowed(self, coordinator, is_charging: bool) -> bool:
         """Per-battery, per-direction whitelist check for time slots.
 
@@ -4090,7 +4057,7 @@ class ChargeDischargeController:
         for slot in relevant:
             if not slot.get(field, False):
                 continue
-            if ChargeDischargeController._slot_matches_local_datetime(slot, now):
+            if operation_slot_matches(slot, now):
                 return True
         return False
 
@@ -5134,7 +5101,7 @@ class ChargeDischargeController:
                 continue
             if direction == "discharge" and not slot.get("allow_discharge", False):
                 continue
-            if ChargeDischargeController._slot_matches_local_datetime(slot, now):
+            if operation_slot_matches(slot, now):
                 return slot
         return None
 
@@ -7001,7 +6968,7 @@ class ChargeDischargeController:
             and schedule is not None
             and getattr(schedule, "chronological_planning_active", False)
         ):
-            now = datetime.now()
+            now = local_now()
             active_slot = next(
                 (slot for slot in schedule.selected_slots if slot.start <= now < slot.end),
                 None,

@@ -211,8 +211,8 @@ def test_weekly_schedule_reserves_only_post_solar_slots(monkeypatch):
         def now(cls, tz=None):
             return now
 
-    monkeypatch.setattr(pricing_engine, "datetime", FixedDateTime)
-    monkeypatch.setattr(pricing_engine.calculations, "datetime", FixedDateTime)
+    monkeypatch.setattr(pricing_engine, "local_now", FixedDateTime.now)
+    monkeypatch.setattr(pricing_engine.calculations, "local_now", FixedDateTime.now)
     ctrl = _ctrl([_Coord(50.0, 10.0)], weekly=True, solar="8.0")
     decision = _run(ctrl)
 
@@ -291,7 +291,7 @@ def test_weekly_reserved_slot_is_cancelled_only_after_reaching_full_soc(monkeypa
         def now(cls, tz=None):
             return now
 
-    monkeypatch.setattr(pricing_engine, "datetime", FixedDateTime)
+    monkeypatch.setattr(pricing_engine, "local_now", FixedDateTime.now)
     slot = PriceSlot(now + timedelta(hours=1), now + timedelta(hours=2), 0.10)
 
     for soc, expected in ((100.0, False), (62.0, True)):
@@ -338,7 +338,7 @@ def test_evening_weekly_fallback_sizes_the_deficit_to_full_soc(monkeypatch):
             return now
 
     monkeypatch.setattr(datetime_module, "datetime", FixedDateTime)
-    monkeypatch.setattr(pricing_engine.calculations, "datetime", FixedDateTime)
+    monkeypatch.setattr(pricing_engine.calculations, "local_now", FixedDateTime.now)
     coord = _Coord(62.0, 10.0, max_soc=90)
     ctrl = _ctrl([coord], weekly=True, solar=None)
     ctrl._charge_ceiling_soc = lambda battery: (

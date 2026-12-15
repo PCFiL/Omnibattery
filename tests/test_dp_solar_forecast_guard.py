@@ -42,7 +42,7 @@ def _frozen_clock(monkeypatch):
         def now(cls, tz=None):
             return cls._value
 
-    monkeypatch.setattr(engine_module, "datetime", _FixedDatetime)
+    monkeypatch.setattr(engine_module, "local_now", _FixedDatetime.now)
     return _FixedDatetime
 
 

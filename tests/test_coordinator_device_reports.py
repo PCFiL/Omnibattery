@@ -75,7 +75,7 @@ def test_the_mismatch_is_logged_rather_than_swallowed(caplog):
     with caplog.at_level(logging.WARNING):
         _sync({"max_charge_power": 0})
     assert "max_charge_power = 0" in caplog.text
-    assert "restarts" in caplog.text or "restart" in caplog.text
+    assert "keeping the last known ceiling" in caplog.text
 
 
 # ----------------------------------------------------------------------

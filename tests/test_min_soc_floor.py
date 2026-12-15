@@ -264,9 +264,8 @@ def test_initial_evaluation_with_valid_forecast_does_not_wait():
 
     assert calls["activate"] == 1
     assert calls["notify"] == 1
-    # One pre-check read plus the read that arms the forecast-revision trigger
-    # against the values this evaluation decided on. No retry wait either way.
-    assert calls["sensor_reads"] == 2
+    # Pre-check, post-await race check, then arm the forecast revision trigger.
+    assert calls["sensor_reads"] == 3
     assert controller.last_evaluation_soc == 50.0
 
 
@@ -316,10 +315,11 @@ def test_initial_evaluation_retries_when_forecast_still_reads_the_previous_day()
     produced a phantom full-day deficit and a "STARTED" notification for a
     charge that the next evaluation immediately cancelled.
     """
-    engine, controller, calls, state, _clock = _make_initial_slot_engine(
+    engine, controller, calls, state, clock = _make_initial_slot_engine(
         forecast_configured=True,
         forecast_state="0",
     )
+    clock["now"] = clock["now"].replace(hour=0)
 
     asyncio.run(engine.handle_time_slot_predictive_charging())
 

@@ -7,12 +7,13 @@ No test connects to a battery or to a running Home Assistant instance.
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
+from homeassistant.util import dt as dt_util
 
 from custom_components.omnibattery import ChargeDischargeController
 from custom_components.omnibattery.sensor import (
@@ -106,7 +107,7 @@ class _MemoryStore:
 
 async def test_restart_restores_final_daily_totals_beyond_the_last_throttled_save():
     controller, _calls = _stop_rig()
-    today = date.today()
+    today = dt_util.now().date()
     values = {
         "_daily_solar_energy_kwh": 6.7891,
         "_daily_home_energy_kwh": 12.3456,
@@ -117,6 +118,9 @@ async def test_restart_restores_final_daily_totals_beyond_the_last_throttled_sav
     for key, value in values.items():
         setattr(controller, key, value)
     controller._household_accumulator_date = today
+    controller._daily_grid_energy_date = today
+    controller._daily_home_energy_date = today
+    controller._daily_solar_energy_date = today
     controller._daily_solar_forecast_initial_kwh = 8.0
     controller._daily_solar_forecast_initial_date = today
     controller._daily_consumption_history = []

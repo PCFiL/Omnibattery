@@ -317,21 +317,12 @@ def test_recent_history_days_all_when_no_slots():
     assert days == [date(2026, 7, 3) - timedelta(days=i) for i in range(1, 8)]
 
 
-def test_initialize_defaults_seeds_seven_calendar_days():
+def test_initialize_defaults_seeds_seven_calendar_days(monkeypatch):
     tracker = _make_history_tracker([], _MON_FRI)
     import custom_components.omnibattery.tracking.consumption_tracker as ct
 
-    class _FrozenDate(date):
-        @classmethod
-        def today(cls):
-            return date(2026, 7, 3)  # Friday
-
-    orig = ct.date
-    ct.date = _FrozenDate
-    try:
-        tracker.initialize_history_with_defaults()
-    finally:
-        ct.date = orig
+    monkeypatch.setattr(ct, "local_now", lambda: datetime(2026, 7, 3))
+    tracker.initialize_history_with_defaults()
 
     seeded = {d for d, _ in tracker._controller._daily_consumption_history}
     assert len(seeded) == 7

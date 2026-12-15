@@ -18,6 +18,6 @@ def test_dashboard_sliders_track_touch_without_relying_on_focus():
 def test_dashboard_sliders_hold_the_submitted_value_until_ha_confirms_it():
     panel = PANEL.read_text(encoding="utf-8")
 
-    assert panel.count("this._markRangePending(range, value);") == 2
+    assert panel.count("this._markRangePending(range, value);") == 3
     assert "range.__pendingUntil = Date.now() + 4000;" in panel
     assert "Math.abs(actual - pending) <= tolerance" in panel

@@ -92,3 +92,39 @@ async def test_registered_phase_sensors_keep_live_values_and_record_numeric_hist
     finally:
         for sensor in sensors:
             await sensor.async_remove()
+
+
+async def test_thermal_status_records_state_without_live_battery_samples(hass):
+    from custom_components.omnibattery.binary_sensor import TemperatureChargeLimitStatusSensor
+    from custom_components.omnibattery.control.temperature_limit import TemperatureChargeLimitManager
+
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    battery = SimpleNamespace(name="MIX AC+", is_available=True, data={"internal_temperature": 45})
+    ctrl = SimpleNamespace(
+        coordinators=[battery], temp_charge_limit_enabled=True, temp_limit_apply_discharge=False,
+        _temp_charge_limit_c=40, _temp_charge_limit_band_c=10, _temp_charge_limit_floor_pct=40,
+    )
+    ctrl._temp_limit_mgr = TemperatureChargeLimitManager(hass, ctrl)
+    sensor = TemperatureChargeLimitStatusSensor(hass, entry, ctrl)
+    component = EntityComponent(logging.getLogger(__name__), "binary_sensor", hass)
+    component._platforms["binary_sensor"].config_entry = entry
+    await component.async_add_entities([sensor])
+    await hass.async_block_till_done()
+    try:
+        live = hass.states.get(sensor.entity_id)
+        assert live.state == "on"
+        assert live.attributes["batteries"][battery.name]["derate_pct"] == 70.0
+        event = Event(EVENT_STATE_CHANGED, {
+            "entity_id": sensor.entity_id, "old_state": None, "new_state": live,
+        })
+        history = json.loads(StateAttributes.shared_attrs_bytes_from_event(event, None))
+        assert States.from_event(event).state == "on"
+        assert "batteries" not in history
+        assert "hottest_temperature" not in history
+        assert history["limit_c"] == 40
+        battery.is_available = False
+        sensor.async_write_ha_state()
+        assert hass.states.get(sensor.entity_id).state == "unknown"
+    finally:
+        await component._async_reset()

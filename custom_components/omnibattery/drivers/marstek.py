@@ -260,7 +260,7 @@ def _derive_register_blocks(definitions: list[dict]) -> list[dict]:
         entries.sort(key=lambda d: d["register"])
         run: list[dict] = []
 
-        def flush(run: list[dict]) -> None:
+        def flush(run: list[dict], interval=scan_interval) -> None:
             if len(run) < 2:
                 return
             start = run[0]["register"]
@@ -268,7 +268,7 @@ def _derive_register_blocks(definitions: list[dict]) -> list[dict]:
             blocks.append({
                 "start": start,
                 "count": end - start + 1,
-                "scan_interval": scan_interval,
+                "scan_interval": interval,
                 "members": [
                     {
                         "key": d["key"],

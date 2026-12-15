@@ -15,11 +15,14 @@ PANEL = Path("custom_components/omnibattery/frontend/marstek-panel.js")
 # feature keeps its switch, its sliders and its status row in one group.
 EXPECTED = [
     ("predictive_charging", "base"),
+    ("predictive_charging_notifications", "base"),
     ("predictive_safety_margin_kwh", "base"),
     ("min_soc_floor_enabled", "base"),
     ("predictive_min_soc_floor", "base"),
     ("price_discharge_control", "price"),
+    ("max_price_threshold_enabled", "price"),
     ("max_price_threshold", "price"),
+    ("discharge_price_threshold_enabled", "price"),
     ("discharge_price_threshold", "price"),
     ("min_arbitrage_margin", "price"),
     ("round_trip_efficiency", "price"),

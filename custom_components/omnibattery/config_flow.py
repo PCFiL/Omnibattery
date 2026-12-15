@@ -11,7 +11,7 @@ from typing import Any
 
 import voluptuous as vol
 
-from homeassistant.core import callback, valid_entity_id
+from homeassistant.core import HomeAssistant, callback, valid_entity_id
 from homeassistant.config_entries import ConfigFlow, OptionsFlow, ConfigEntry
 from homeassistant.const import (
     CONF_HOST,
@@ -975,8 +975,8 @@ def _charging_window_schema_fields(existing_windows: list[dict]) -> dict:
         req = vol.Required if i == 1 else vol.Optional
         if existing:
             # Rows 2..N are clearable: a default would restore a row the user just emptied (#547).
-            def prefill(value):
-                return {"default": value} if i == 1 else {"description": {"suggested_value": value}}
+            def prefill(value, required=i == 1):
+                return {"default": value} if required else {"description": {"suggested_value": value}}
 
             fields[req(f"start_time{sfx}", **prefill(existing["start_time"]))] = TimeSelector()
             fields[req(f"end_time{sfx}", **prefill(existing["end_time"]))] = TimeSelector()

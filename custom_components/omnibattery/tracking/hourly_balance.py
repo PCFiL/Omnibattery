@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, time as dt_time
+from datetime import datetime
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
+from ..infra.clock import local_now, operation_slot_matches
 from ..const import (
     DOMAIN,
     HOURLY_BALANCE_STORAGE_KEY,
@@ -499,22 +500,8 @@ class HourlyBalanceManager:
         if not enabled_slots:
             return True
 
-        now = datetime.now()
-        current_time = now.time()
-        current_day = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"][now.weekday()]
-
-        for slot in enabled_slots:
-            if current_day not in slot.get("days", []):
-                continue
-            try:
-                start_t = dt_time.fromisoformat(slot["start_time"])
-                end_t = dt_time.fromisoformat(slot["end_time"])
-            except (KeyError, ValueError):
-                continue
-            if start_t <= current_time <= end_t:
-                return True
-
-        return False
+        now = local_now()
+        return any(operation_slot_matches(slot, now) for slot in enabled_slots)
 
     def _get_compensation_block_reason(self, offset: float) -> str | None:
         """Return a reason string if the positive offset is blocked, else None.

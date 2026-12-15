@@ -33,6 +33,7 @@ from datetime import datetime, timedelta
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
+from ..infra.clock import local_now
 from ..const import CHARGE_EFFICIENCY, PREDICTIVE_MODE_DYNAMIC_PRICING
 from ..drivers.base import has_solar_production_source
 from ..pricing.curtailment import BatterySnapshot, distribute_solar_forecast
@@ -127,7 +128,7 @@ class DischargeReserveManager:
 
     def _now(self) -> datetime:
         """Return local wall-clock time, isolated for deterministic tests."""
-        return datetime.now()
+        return local_now()
 
     @property
     def plan(self) -> ReservePlan | None:

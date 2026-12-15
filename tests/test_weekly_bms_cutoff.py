@@ -348,3 +348,35 @@ async def test_weekly_completion_queues_post_cutoff_measurement_below_pause_volt
         == MaxSocChargeManager._BMS_CUTOFF_MEASUREMENT_PENDING
     )
     assert ctrl._normal_balance_last_delta_v == {}
+
+
+@pytest.mark.parametrize("power", [-3000, -11, False, float("-inf"), "unavailable"])
+def test_discharge_or_bad_power_cannot_confirm_zendure_full(power):
+    coord = _Coord("mix", soc=99, power=power, commanded=2500, inv=None, brand="zendure")
+    manager = _mgr(coord)
+    for _ in range(2 * _BMS_CUTOFF_REQUIRED_CYCLES):
+        manager.tick_bms_cutoff()
+    assert not manager.is_bms_cutoff_confirmed(coord)
+    assert not manager.is_battery_full(coord)
+
+
+def test_refusals_separated_by_real_discharge_do_not_accumulate():
+    coord = _Coord("mix", soc=99, power=0, commanded=2500, inv=None, brand="zendure")
+    manager = _mgr(coord)
+    for _ in range(_BMS_CUTOFF_REQUIRED_CYCLES - 1):
+        manager.tick_bms_cutoff()
+    coord.data["battery_power"] = -800
+    manager.tick_bms_cutoff()
+    coord.data["battery_power"] = 0
+    manager.tick_bms_cutoff()
+    assert not manager.is_battery_full(coord)
+    assert manager._bms_cutoff_counts["mix"] == 1
+
+
+@pytest.mark.parametrize("power", [-10, 0, 10])
+def test_small_noise_keeps_real_zendure_refusal_detectable(power):
+    coord = _Coord("mix", soc=99, power=power, commanded=200, inv=None, brand="zendure")
+    manager = _mgr(coord)
+    for _ in range(_BMS_CUTOFF_REQUIRED_CYCLES):
+        manager.tick_bms_cutoff()
+    assert manager.is_battery_full(coord)
