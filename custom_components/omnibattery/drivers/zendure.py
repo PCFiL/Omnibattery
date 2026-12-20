@@ -202,6 +202,47 @@ _DECIPERCENT_KEYS = frozenset({"soc_set", "min_soc"})
 # duration.
 _REMAIN_TIME_SENTINEL = 59940
 
+# Capture only numeric device fields. In particular never copy the report
+# envelope, serials, packData, HTTP response text or network configuration.
+_REPORT_FIELDS = (
+    "electricLevel", "minSoc", "socSet", "socStatus", "packState", "acMode",
+    "smartMode", "inputLimit", "outputLimit", "chargeMaxLimit", "inverseMaxPower",
+    "gridInputPower", "outputHomePower", "outputPackPower", "packInputPower",
+    "pvacSwitch", "solarInputPower", "gridOffMode", "gridOffPower", "gridOffPower2",
+    "pass", "gridReverse", "slaveAddr", "powerhubStatus", "faultLevel", "is_error",
+    "chargeAvailPower", "dischargeAvailPower", "derateFlag", "dataReady",
+)
+
+
+def _number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _mix_ac_feedback(props: dict) -> str:
+    """Classify a single, complete poll. Never infer idle from net cancellation."""
+    powers = ("gridInputPower", "outputHomePower", "outputPackPower", "packInputPower")
+    if not all(_number(props.get(k)) and props[k] >= 0 for k in powers):
+        return "unknown"
+    if any(props[k] for k in powers):
+        return "moving"
+    if not all(_number(props.get(k)) and props[k] == 0 for k in (
+        "socStatus", "faultLevel", "is_error", "pvacSwitch", "solarInputPower",
+    )) or props.get("gridOffMode") != 2 or props.get("dataReady", 1) != 1 or any(
+        props.get(k, 0) != 0 for k in (
+            "gridOffPower", "gridOffPower2", "slaveAddr", "powerhubStatus", "derateFlag",
+        )
+    ):
+        return "blocked"
+    if not all(_number(props.get(k)) for k in ("electricLevel", "minSoc", "socSet")):
+        return "unknown"
+    mode = props.get("acMode")
+    if not _number(mode) or mode not in (_AC_MODE_CHARGE, _AC_MODE_DISCHARGE):
+        return "unknown"
+    limit = props.get("inputLimit" if mode == _AC_MODE_CHARGE else "outputLimit")
+    if not _number(limit) or limit < 0:
+        return "unknown"
+    return "reset" if limit == 0 else "held"
+
 
 def _signed_power(charge, discharge) -> float | None:
     """Use a complete, finite pair. Missing telemetry cannot prove idle."""
@@ -428,6 +469,11 @@ class ZendureLocalDriver(BatteryDriver):
         self._lamp_refreshed_at: float | None = None
         self._deep_standby_requested = False
         self._last_setpoint_net: int | None = None
+        self._last_report_at: float | None = None
+        self._last_report: dict = {}
+        self._last_power_write: dict = {}
+        self._last_power_write_at: float | None = None
+        self._write_rejected = False
         self._last_control_write_at: float | None = None
         self._last_control_smart_mode: int | None = None
         self._write_generation = 0
@@ -608,6 +654,13 @@ class ZendureLocalDriver(BatteryDriver):
         self._update_model_from_product(self._product)
 
         snapshot = self._snapshot_from_report(data)
+        props = data.get("properties", {})
+        self._last_report_at = time.monotonic()
+        self._last_report = {
+            key: props[key] for key in _REPORT_FIELDS if _number(props.get(key))
+        }
+        if _number(data.get("version")):
+            self._last_report["api_version"] = data["version"]
 
         if generation == self._write_generation:
             await self._maintain_idle_and_lamp(data.get("properties", {}))
@@ -619,11 +672,25 @@ class ZendureLocalDriver(BatteryDriver):
             snapshot = {
                 k: v for k, v in snapshot.items()
                 if k in keys
-                or k in ("max_charge_power", "battery_total_energy", DELIVERED_AC_POWER_KEY, "soc_status")
+                or k in ("max_charge_power", "battery_total_energy", DELIVERED_AC_POWER_KEY,
+                         "soc_status", "mix_ac_feedback")
                 or _PACK_KEY_RE.match(k)
             }
 
         return snapshot
+
+    def control_diagnostics(self) -> dict:
+        """Return the last device poll separately from optimistic write echoes."""
+        now = time.monotonic()
+        return {
+            "report": dict(self._last_report),
+            "report_age_s": (round(now - self._last_report_at, 1)
+                             if self._last_report_at is not None else None),
+            "last_power_write": dict(self._last_power_write),
+            "last_power_write_age_s": (round(now - self._last_power_write_at, 1)
+                                       if self._last_power_write_at is not None else None),
+            "deep_standby_requested": self._deep_standby_requested,
+        }
 
     def _maintenance_permitted(self) -> bool:
         """Never let a telemetry poll bypass manual/VE/backup ownership."""
@@ -809,6 +876,8 @@ class ZendureLocalDriver(BatteryDriver):
         snapshot[DELIVERED_AC_POWER_KEY] = _signed_power(
             props.get("gridInputPower"), props.get("outputHomePower")
         )
+        if self._model == ZENDURE_MODEL_4000MIX_AC_PLUS:
+            snapshot["mix_ac_feedback"] = _mix_ac_feedback(props)
         return snapshot
 
     def _update_model_from_product(self, product: str | None) -> None:
@@ -910,10 +979,16 @@ class ZendureLocalDriver(BatteryDriver):
             applied_net = 0
 
         ok = await self._post_write(payload)
+        self._last_power_write_at = time.monotonic()
+        failure = "device_rejected" if self._write_rejected else "http_write_failed"
+        self._last_power_write = {
+            "requested_w": applied_net,
+            "result": "sent" if ok else failure,
+        }
         if not ok:
             return SetpointResult(
                 ok=False, net_power_w=applied_net, confirmed=False,
-                failure_reason="http_write_failed",
+                failure_reason=failure,
             )
 
         # Echo the written state (minus smartMode) for the coordinator's cache.
@@ -944,14 +1019,15 @@ class ZendureLocalDriver(BatteryDriver):
         # commanded power reports ack_mismatch whenever the setpoint exceeds the
         # cap — even though the write was accepted. Confirm against the clamped
         # value the device will actually honour.
-        if net_power_w > 0:
-            cap = props.get("chargeMaxLimit", power)
-            confirmed = props.get("inputLimit") == min(power, cap)
-        elif net_power_w < 0:
-            cap = props.get("inverseMaxPower", power)
-            confirmed = props.get("outputLimit") == min(power, cap)
-        else:
-            confirmed = props.get("outputLimit") == 0
+        cap = props.get("chargeMaxLimit" if net_power_w > 0 else "inverseMaxPower", power)
+        limit = props.get("inputLimit" if net_power_w > 0 else "outputLimit")
+        confirmed = (
+            _number(props.get("acMode")) and props["acMode"] == payload["acMode"]
+            and _number(limit)
+            and (limit == 0 if power == 0 else (
+                _number(cap) and cap > 0 and limit == min(power, cap)
+            ))
+        )
 
         # Full snapshot echo so the coordinator cache reflects the readback.
         echo = self._snapshot_from_report(data)
@@ -987,14 +1063,13 @@ class ZendureLocalDriver(BatteryDriver):
 
     def net_power_from_data(self, data: dict):
         ac_mode = data.get("ac_mode")
-        if ac_mode is None:
+        if not _number(ac_mode) or ac_mode not in (_AC_MODE_CHARGE, _AC_MODE_DISCHARGE):
             return None
-        if int(ac_mode) == _AC_MODE_CHARGE:
-            limit = data.get("input_limit")
-            return int(limit) if limit is not None else None
-        # _AC_MODE_DISCHARGE or idle: output_limit (0 = idle/hold)
-        limit = data.get("output_limit")
-        return -int(limit) if limit is not None else None
+        charging = ac_mode == _AC_MODE_CHARGE
+        limit = data.get("input_limit" if charging else "output_limit")
+        if not _number(limit) or limit < 0:
+            return None
+        return int(limit) if charging else -int(limit)
 
     def floor_passthrough_w(self, data: dict) -> Optional[int]:
         """Allow only the 2400 Pro's measured panel power through at its floor."""
@@ -1103,6 +1178,7 @@ class ZendureLocalDriver(BatteryDriver):
 
     async def _post_write(self, properties: dict, *, maintenance: bool = False) -> bool:
         """POST /properties/write with the given property dict."""
+        self._write_rejected = False
         if not maintenance:
             self._write_generation += 1
             self._idle_since = None
@@ -1138,6 +1214,23 @@ class ZendureLocalDriver(BatteryDriver):
                             continue
                         if not self._shutting_down:
                             _LOGGER.warning("Zendure POST %s → HTTP %s", url, resp.status)
+                        return False
+                    # Some firmware reports application errors over HTTP 200.
+                    # Legacy devices can also return an empty success body.
+                    try:
+                        reply = await resp.json(content_type=None)
+                    except ValueError:
+                        # Preserve plain-text acknowledgments from old devices.
+                        return (await resp.read()).strip().lower() in (b"", b"ok", b"success")
+                    if isinstance(reply, dict):
+                        code = reply.get("code")
+                        self._write_rejected = (
+                            reply.get("success") is False or (_number(code) and code >= 400)
+                        )
+                    elif reply is False:
+                        self._write_rejected = True
+                    if self._write_rejected:
+                        _LOGGER.warning("Zendure rejected a write despite HTTP 200")
                         return False
                     return True
             except asyncio.TimeoutError:

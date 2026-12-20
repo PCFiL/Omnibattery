@@ -4,6 +4,7 @@ Only HTTP transport is replaced: these tests exercise the real phase runtime,
 guarded controller writer, coordinator and Zendure JSON driver for two MIX PRO
 and one MIX AC+. An HTTP 200 must not be confused with delivered grid power.
 """
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -420,3 +421,184 @@ async def test_delayed_charge_after_zero_ack_keeps_its_unmetered_ac_reserved(zen
     assert state.sessions[0].post.call_count == before
     assert ctl._phase_runtime._grid_charge_pending_w["L1"] >= 700
     assert sum(battery.commanded_charge_power for battery in state.batteries[1:]) <= 900
+
+
+def _normal_ac_phase(state, grid_w):
+    """Run daytime PD on L3 with idle reports from a healthy, standalone MIX AC+."""
+    state.night.freezer.move_to("2026-11-14T11:00:00+00:00")
+    state.controller.grid_charging_active = False
+    state.controller.predictive_charging_enabled = False
+    state.phase_loads[:] = [0, 0, grid_w]
+    state.reports[2]["properties"].update(
+        electricLevel=62, smartMode=0, gridOffMode=2, pvacSwitch=0,
+        gridOffPower=0, solarInputPower=0, packState=0,
+    )
+    return state.sessions[2]
+
+
+def _requests(session):
+    return [
+        props["inputLimit"] if props["acMode"] == 1 else -props["outputLimit"]
+        for call in session.post.call_args_list
+        if "acMode" in (props := call.kwargs["json"]["properties"])
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("grid_w", [450, -450])
+async def test_mix_ac_lost_order_retries_once_without_winding_up(zendure_night, grid_w):
+    state = zendure_night
+    ac = _normal_ac_phase(state, grid_w)
+    await state.tick()  # startup zero
+    await state.tick()  # first command, HTTP 200
+    assert _requests(ac) == [0, -grid_w]
+    for _ in range(2):
+        await state.tick(seconds=5)  # idle report during wake-up
+    assert _requests(ac) == [0, -grid_w]
+    state.phase_loads[2] = grid_w / 2
+    await state.tick(seconds=5)
+    assert _requests(ac) == [0, -grid_w, -grid_w / 2]
+    for _ in range(9):
+        await state.tick()
+    assert len(_requests(ac)) == 3
+    assert state.controller._phase_runtime.safety_status["L3"] == "idle_setpoint_not_applied"
+    assert all(_requests(s) == [0] for s in state.sessions[:2])
+    state.deliver_latest()
+    await state.tick()
+    assert state.batteries[2].data["ac_delivered_power"] == -grid_w / 2
+    state.phase_loads[2] = grid_w
+    await state.tick()
+    assert _requests(ac)[-1] == -grid_w
+
+
+@pytest.mark.asyncio
+async def test_mix_ac_reverts_at_ceiling_recovers_from_current_local_load(zendure_night):
+    state = zendure_night
+    ac = _normal_ac_phase(state, 4000)
+    for _ in range(7):
+        await state.tick()
+        state.deliver_latest()
+    assert _requests(ac)[-1] == -4000
+    before = len(_requests(ac))
+    state.reports[2]["properties"].update(
+        acMode=2, outputLimit=0, packInputPower=0, outputHomePower=0, smartMode=0,
+    )
+    state.phase_loads[2] = 330
+    for _ in range(5):
+        await state.tick(seconds=5)
+    assert _requests(ac)[before:] == [-330]
+    state.deliver_latest()
+    await state.tick()
+    assert state.batteries[2].data["ac_delivered_power"] == -330
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", [
+    "pause", "manual", "individual", "block", "floor", "calibration", "powerhub",
+    "offgrid", "missing", "stale", "retained", "reverse", "balanced", "alarm",
+])
+async def test_mix_ac_recovery_never_bypasses_controls_or_replays_old_demand(
+    zendure_night, reason,
+):
+    state = zendure_night
+    ac = _normal_ac_phase(state, 650)
+    ctl = state.controller
+    await state.tick()
+    await state.tick()
+    await state.tick(seconds=5)
+    assert _requests(ac) == [0, -650]
+    battery = state.batteries[2]
+    props = state.reports[2]["properties"]
+    if reason == "pause":
+        ctl.ev_charging_pause_enabled = True
+    elif reason == "manual":
+        ctl.manual_mode_enabled = True
+    elif reason == "individual":
+        battery.battery_manual_mode_enabled = True
+    elif reason == "block":
+        ctl.set_discharge_block("test", "test", {}, coordinator=battery)
+    elif reason == "floor":
+        props["electricLevel"] = battery.min_soc
+    elif reason == "calibration":
+        props["socStatus"] = 1
+    elif reason == "powerhub":
+        props["powerhubStatus"] = 1
+    elif reason == "offgrid":
+        props["gridOffMode"] = 0
+    elif reason == "missing":
+        del props["packInputPower"]
+    elif reason == "retained":
+        props["outputLimit"] = 650
+    elif reason == "reverse":
+        state.phase_loads[2] = -800
+    elif reason == "balanced":
+        state.phase_loads[2] = 0
+    elif reason == "alarm":
+        props["faultLevel"] = 1
+    if reason == "stale":
+        await state.tick(seconds=20, dispatch=False)
+        battery._key_update_times["mix_ac_feedback"] = dt_util.utcnow() - timedelta(seconds=16)
+        await ctl._phase_runtime.run()
+    else:
+        await state.tick(seconds=15)
+    if reason in ("block", "reverse", "balanced"):
+        assert _requests(ac) == [0, -650, 0]
+    else:
+        assert _requests(ac) == [0, -650]
+
+
+@pytest.mark.asyncio
+async def test_three_phase_diagnostics_separate_requests_and_unmodified_reports(zendure_night):
+    import json
+    from custom_components.omnibattery.diagnostics import _driver_info, _predictive_charging_info
+
+    state = zendure_night
+    _normal_ac_phase(state, 855)
+    state.reports[2]["version"] = 4
+    state.reports[2]["properties"].update(
+        private="sensitive", serial="sensitive", slaveAddr=0, derateFlag=float("nan"),
+    )
+    await state.tick()
+    await state.tick()
+    battery = state.batteries[2]
+    control = _driver_info(battery)["control"]
+    assert control["last_power_write"] == {"requested_w": -800, "result": "sent"}
+    assert control["report"]["outputLimit"] == 0
+    assert control["report"]["api_version"] == 4
+    assert control["report"]["smartMode"] == 0
+    assert "derateFlag" not in control["report"]
+    serialized = json.dumps(control, allow_nan=False)
+    assert "sensitive" not in serialized
+    assert "MIX3-TEST" not in serialized
+    assert "192.0.2." not in serialized
+    info = _predictive_charging_info(state.controller, state.batteries)
+    assert info["batteries"][battery.name]["commanded_discharge_power_w"] == 800
+    assert info["batteries"][battery.name]["discharge_blockers"] == []
+
+
+@pytest.mark.asyncio
+async def test_mix_pro_does_not_inherit_the_mix_ac_recovery(zendure_night):
+    state = zendure_night
+    _normal_ac_phase(state, 0)
+    state.phase_loads[:] = [450, 450, 0]
+    for _ in range(4):
+        await state.tick(seconds=5)
+    for session in state.sessions[:2]:
+        assert _requests(session) == [0, -450, -900, -1350]
+    assert _requests(state.sessions[2]) == [0]
+
+
+@pytest.mark.asyncio
+async def test_mix_ac_running_at_household_load_needs_no_retry(zendure_night):
+    state = zendure_night
+    ac = _normal_ac_phase(state, 855)
+    state.reports[2]["properties"]["electricLevel"] = 35
+    for _ in range(3):
+        await state.tick()
+        state.deliver_latest()
+    assert _requests(ac) == [0, -800, -855]
+    state.reports[2]["properties"].update(packInputPower=853, outputHomePower=853)
+    for _ in range(5):
+        await state.tick()
+    assert _requests(ac) == [0, -800, -855]
+    assert state.controller._phase_runtime.safety_status["L3"] == "normal_no_change"

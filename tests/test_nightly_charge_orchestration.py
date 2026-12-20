@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
+from homeassistant.config_entries import ConfigEntries
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.util import dt as dt_util
@@ -81,6 +82,9 @@ async def night(tmp_path, monkeypatch, freezer):
     monkeypatch.setattr(dt_util, "now", lambda: datetime.now(timezone.utc).astimezone(PARIS))
     hass = HomeAssistant(str(tmp_path))
     hass.config.time_zone = "Europe/Paris"
+    # HA 2026.12 waits for config entries even when the entity registry is empty.
+    hass.config_entries = ConfigEntries(hass, {})
+    await hass.config_entries.async_initialize()
     dr.async_setup(hass)
     await dr.async_load(hass, load_empty=True)
     await er.async_load(hass, load_empty=True)

@@ -11,10 +11,10 @@
 - Hoymiles MS-A2 and HiBattery MQTT models
 
 > [!NOTE]
-> **PCFiL fork (v1.6.16):** This repository includes additional three-phase
+> **PCFiL fork (v1.6.17):** This repository includes additional three-phase
 > predictive charging, EDF Tempo, AROME forecasting and safety improvements
 > beyond the [original ffunes/Omnibattery project](https://github.com/ffunes/Omnibattery).
-> See [fork-specific behaviour](#pcfil-fork-three-phase-predictive-charging-v1616)
+> See [fork-specific behaviour](#pcfil-fork-three-phase-predictive-charging-v1617)
 > and the [changelog](CHANGELOG.md). Features documented on the original
 > project's website may differ from this fork.
 
@@ -61,7 +61,7 @@ Full documentation (configuration, features, entities, troubleshooting) is avail
 
 **[Upstream Omnibattery documentation](https://ffunes.github.io/Omnibattery/)** (general features).
 
-For this fork's additional features, see the [three-phase charging guide below](#pcfil-fork-three-phase-predictive-charging-v1616), [Tempo preview and phase recovery](docs/tempo-preview.md), [EDF Tempo](site-docs/features/edf-tempo.md), [AROME solar forecasts](site-docs/features/arome-solar-forecast.md), and [CHANGELOG.md](CHANGELOG.md).
+For this fork's additional features, see the [three-phase charging guide below](#pcfil-fork-three-phase-predictive-charging-v1617), [Tempo preview and phase recovery](docs/tempo-preview.md), [EDF Tempo](site-docs/features/edf-tempo.md), [AROME solar forecasts](site-docs/features/arome-solar-forecast.md), and [CHANGELOG.md](CHANGELOG.md).
 
 ## Requirements
 
@@ -138,7 +138,7 @@ If the old config entries were deleted from *Settings → Devices & Services* be
 
 After migration, system entities keep their old `marstek_venus_system_*` IDs. If you want to rename them, go to **Settings → Devices & Services → Omnibattery → ⋯ → Recreate entity IDs**. This renames them in-place with history preserved, but any automations, templates, or Energy dashboard entries that reference the old IDs must be updated manually.
 
-## PCFiL fork: three-phase predictive charging (v1.6.16)
+## PCFiL fork: three-phase predictive charging (v1.6.17)
 
 The PCFiL fork keeps the original battery integrations and PD regulation while
 adding EDF Tempo-aware, per-phase **Time Slot** charging. The scenario is three
@@ -175,6 +175,34 @@ battery-sized budget, and it does not become a hidden second battery limit.
 The same calculation applies to weekly full charge, Tempo, predictive charging,
 low-SOC recovery and their planning/preview paths. See the
 [1.6.13 validation report](site-docs/fix-1.6.13-grid-charge-validation.md).
+
+### 1.6.17 — Zendure 4000 MIX AC+ at idle
+
+During ordinary per-phase regulation, the 4000 MIX AC+ can now recover
+from a lost setpoint even when the previous command reached its ceiling.
+When both AC and pack power remain at zero, the controller stops adding
+successive corrections to the pending request. It allows **one** replacement
+only after two separate idle reports, at least 15 seconds after the command,
+with a fresh phase meter and a zero active device limit. The current phase
+demand, previous request and configured step bound that replacement.
+It goes through the normal guarded writer. A retained nonzero limit with
+no power does not trigger a replacement. MIX PRO regulation and scheduled
+grid charging keep their existing rules.
+
+If a battery stays idle, download the Home Assistant integration diagnostics
+**before** reloading. Compare the following fields.
+
+- `data.predictive_charging.batteries` gives the phase status, accepted
+  command, charge and discharge requests, SOC, limits and measured AC watts.
+  Negative watts mean discharge. `normal_no_change` can indicate steady delivery.
+- `data.batteries[].driver.control` keeps the last Zendure power write and
+  the last poll separate, with their ages. The report uses native units
+  (`minSoc` and `socSet` are tenths of a percent). `sent` only describes the
+  write. Check actual AC power to verify delivery.
+- `idle_limit_retained` means the active limit is still nonzero at zero
+  power. `idle_setpoint_not_applied` means the unit still reports a cleared
+  limit after a replacement was attempted. Check the report for device faults,
+  SOC calibration, off-grid operation and other controllers before restarting.
 
 ### 1.6.16 — Weekly charge, local time and thermal status
 
@@ -319,7 +347,7 @@ For the EDF Tempo setup, authorized grid-charging hours are **22:00–06:00
 Europe/Paris**, including the period across midnight. Charging is evaluated
 at the beginning of the permitted slot and blocked outside that window.
 
-| Situation | Behaviour in v1.6.16 |
+| Situation | Behaviour in v1.6.17 |
 | --- | --- |
 | Entering a configured HC window | Immediate evaluation with current SOC and forecasts |
 | Predictive grid charging **active** | Full re-evaluation after **30 minutes** |

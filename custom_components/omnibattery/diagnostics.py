@@ -395,14 +395,18 @@ def _curtailment_info(controller) -> dict[str, object]:
 
 
 def _driver_info(coordinator) -> dict[str, Any]:
-    """Static driver traits (no host/serial, which are identifiers)."""
+    """Driver traits and optional sanitized control feedback."""
     driver = coordinator.driver
     caps = coordinator.capabilities
-    return {
+    info = {
         "connected": driver.connected,
         "model_label": driver.model_label,
         "capabilities": asdict(caps) if is_dataclass(caps) else str(caps),
     }
+    control = getattr(driver, "control_diagnostics", None)
+    if callable(control):
+        info["control"] = control()
+    return info
 
 
 def _tracker_info(controller, coordinator) -> dict[str, Any]:
@@ -668,12 +672,19 @@ def _predictive_charging_info(controller, coordinators) -> dict[str, Any]:
             "commanded_charge_power_w": _rounded_number(
                 getattr(coordinator, "commanded_charge_power", None), 1
             ),
+            "commanded_discharge_power_w": _rounded_number(
+                getattr(coordinator, "commanded_discharge_power", None), 1
+            ),
+            "discharge_blockers": sorted(
+                controller.get_discharge_blockers(coordinator)
+            ) if callable(getattr(controller, "get_discharge_blockers", None)) else [],
             "telemetry": {
                 key: _safe_number(telemetry.get(key))
                 for key in (
                     "battery_soc", "battery_total_energy", "battery_power",
                     "ac_delivered_power", "ac_mode", "input_limit",
                     "output_limit", "max_charge_power", "pack_count",
+                    "min_soc", "soc_set", "soc_status", "inverse_max_power",
                 )
             },
         }

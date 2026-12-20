@@ -972,3 +972,57 @@ async def test_bad_temperature_does_not_discard_the_rest_of_a_report(bad):
     assert snapshot["pack1_temperature"] is None
     assert snapshot["battery_soc"] == 80
     assert snapshot["ac_delivered_power"] == -50
+
+
+@pytest.mark.parametrize("reply", [{"success": False, "code": 200}, {"code": 403}])
+async def test_http_200_with_explicit_device_refusal_is_not_accepted(reply):
+    session = _session()
+    session.post.return_value = _cm(_resp(200, reply))
+    driver = _driver(session=session)
+    result = await driver.apply_setpoint(-600, read_back=False)
+    assert not result.ok
+    assert not result.applied
+    assert result.failure_reason == "device_rejected"
+    assert not await driver.standby()
+
+
+@pytest.mark.parametrize("mode", [0, 127, 255, None, "invalid", True])
+async def test_unknown_ac_mode_cannot_confirm_a_stale_limit(mode):
+    driver = _driver()
+    assert driver.net_power_from_data({
+        "ac_mode": mode, "output_limit": 400, "input_limit": 200,
+    }) is None
+
+
+@pytest.mark.parametrize("reply", [None, {}, {"success": True, "code": 200}])
+async def test_zendure_write_response_compatibility(reply):
+    session = _session()
+    session.post.return_value.__aenter__.return_value.json.return_value = reply
+    result = await _driver(session=session).apply_setpoint(500, read_back=False)
+    assert result.ok and not result.confirmed
+
+
+@pytest.mark.parametrize("raw, accepted", [(b"OK", True), (b"invalid response", False)])
+async def test_plain_text_write_response(raw, accepted):
+    session = _session()
+    response = session.post.return_value.__aenter__.return_value
+    response.json.side_effect = ValueError()
+    response.read = AsyncMock(return_value=raw)
+    result = await _driver(session=session).apply_setpoint(-500, read_back=False)
+    assert result.ok is accepted
+
+
+@pytest.mark.parametrize("request_w, mode, limit, cap", [
+    (-500, 1, 500, 4000), (500, 2, 500, 4000), (0, 1, 0, 4000),
+    (-500, 2, 0, 0), (500, 1, 0, 0),
+])
+async def test_inactive_or_disabled_limit_is_not_a_confirmation(
+    monkeypatch, request_w, mode, limit, cap,
+):
+    monkeypatch.setattr("custom_components.omnibattery.drivers.zendure.asyncio.sleep", AsyncMock())
+    session = _session(get_data={"properties": {
+        "acMode": mode, "inputLimit": limit, "outputLimit": limit,
+        "inverseMaxPower": cap, "chargeMaxLimit": cap,
+    }})
+    result = await _driver(session=session).apply_setpoint(request_w)
+    assert not result.confirmed

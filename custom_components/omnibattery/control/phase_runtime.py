@@ -89,6 +89,7 @@ class PhaseRuntime:
     STOP_REASSERT_S = 30.0
     METER_RECOVERY_S = 10.0
     GRID_FEEDBACK_SETTLE_S = 4.0
+    IDLE_RECHECK_S = 15.0
 
     def __init__(self, controller):
         self.controller = controller
@@ -121,6 +122,8 @@ class PhaseRuntime:
         self._grid_charge_pending_w: dict[str, float] = {}
         self._grid_charge_observed_raise: dict[str, tuple[float, datetime]] = {}
         self._direction_transitions: dict[str, _DirectionTransition] = {}
+        self._idle_seen: dict[str, datetime] = {}
+        self._idle_retried: set[str] = set()
         # Optional system limits are two independent budgets. Opposite flows
         # on different phases must never cancel each other's reservation.
         self._system_power_reserved: dict[str, tuple[float, float]] = {}
@@ -515,6 +518,8 @@ class PhaseRuntime:
             perf.command(accepted=ok, standby=True)
         if ok:
             self.manager.acknowledge(phase, 0, now=now)
+            self._idle_seen.pop(phase, None)
+            self._idle_retried.discard(phase)
             self._initialized.add(phase)
             self._stop_confirmed.add(phase)
             self._last_stop_ack[phase] = now
@@ -582,6 +587,84 @@ class PhaseRuntime:
             return True
         self._direction_transitions.pop(phase, None)
         return False
+
+    def _check_idle_setpoint(self, channel, battery, selected, prior, proposed, wall_now):
+        """Bound normal PD after an accepted order with no AC or cell movement.
+
+        Only the 4000 MIX AC+ supplies this coherent poll marker. A sleeping
+        inverter can need several seconds to respond. Do not accumulate the
+        same grid error each cycle or leave a dropped order stuck at the cap.
+        """
+        phase = channel.phase
+        data = battery.data
+        feedback = data.get("mix_ac_feedback")
+        previous = prior.last_command_w
+        if feedback is None or not previous:
+            return proposed, None
+        attempt = self._grid_charge_attempts.get(phase)
+        times = getattr(battery, "_key_update_times", {})
+        stamp = times.get("mix_ac_feedback")
+        fresh = (
+            attempt is not None and stamp is not None and stamp > attempt.at
+            and 0 <= (wall_now - stamp).total_seconds() <= 15
+        )
+        if not fresh:
+            self._idle_seen.pop(phase, None)
+            if proposed is not None and (proposed - previous) * previous > 0:
+                return None, "idle_waiting_feedback"
+            return proposed, None
+        if feedback == "moving":
+            self._idle_seen.pop(phase, None)
+            if (data.get(DELIVERED_AC_POWER_KEY) or 0) * previous > 0:
+                self._idle_retried.discard(phase)
+            return proposed, None
+
+        error = selected.reading.power_w - channel.target_w
+        if feedback not in ("reset", "held"):
+            self._idle_seen.pop(phase, None)
+            if proposed is not None and (proposed - previous) * previous > 0:
+                return None, "idle_feedback_" + feedback
+            return proposed, None
+        # If the load vanished, cancel the pending order via the existing
+        # zero-before-reversal interlock. Never subtract from fictional watts.
+        if abs(error) <= channel.deadband_w or error * previous >= 0:
+            if proposed is None and (stamp - attempt.at).total_seconds() < self.IDLE_RECHECK_S:
+                return None, "idle_waiting_feedback"
+            return 0, None
+        # A retained nonzero limit with no movement may be a device-side hold.
+        # Only a confirmed *lost* setpoint qualifies for a replacement.
+        if feedback == "held":
+            self._idle_seen.pop(phase, None)
+            return None, "idle_limit_retained"
+        if phase in self._idle_retried:
+            return None, "idle_setpoint_not_applied"
+        first = self._idle_seen.setdefault(phase, stamp)
+        after = attempt.at + timedelta(
+            seconds=max(self.IDLE_RECHECK_S, channel.min_command_interval_s)
+        )
+        meter = self.controller.hass.states.get(selected.entity_id)
+        meter_stamp = getattr(meter, "last_reported", None)
+        if (stamp <= first or stamp < after or meter_stamp is None
+                or not max(first, after) <= meter_stamp <= wall_now
+                or not attempt.accepted or attempt.requested_w != previous):
+            return None, "idle_waiting_feedback"
+
+        # Never fight a different active order or an SOC cutoff. The guarded
+        # writer still applies all live power limits and ownership checks.
+        native = battery.driver.net_power_from_data(data)
+        soc = data.get("battery_soc")
+        cutoff_key = "min_soc" if previous < 0 else "soc_set"
+        cutoff = data.get(cutoff_key)
+        if (native != 0 or times.get("battery_soc") != stamp or times.get(cutoff_key) != stamp
+                or soc is None or not isfinite(soc) or cutoff is None or not isfinite(cutoff)
+                or (previous < 0 and soc <= max(battery.min_soc, cutoff))
+                or (previous > 0 and soc >= min(battery.max_soc, cutoff))):
+            return None, "idle_setpoint_blocked"
+        retry = int(min(abs(previous), channel.max_step_w, abs(error) * min(1.0, channel.kp)))
+        if not retry:
+            return None, "idle_setpoint_blocked"
+        self._idle_retried.add(phase)
+        return (retry if previous > 0 else -retry), "idle_retry"
 
     def _hold_safety_override(self, channel, battery, phase_grid_w):
         """Economic SOC retention must not prevent protective discharge.
@@ -1244,6 +1327,12 @@ class PhaseRuntime:
                 max_discharge_w=max_discharge,
                 now=now,
             )
+            proposed, idle_status = self._check_idle_setpoint(
+                channel, battery, selected, prior, proposed, wall_now,
+            )
+            if idle_status and proposed is None:
+                self.safety_status[phase] = idle_status
+                continue
             if proposed is None:
                 if capacity_reserve and max_discharge == 0 and prior.last_command_w == 0:
                     # plan() has no changed command to ACK at the clamp. Track
@@ -1278,7 +1367,9 @@ class PhaseRuntime:
                 perf.command(accepted=ok)
             if ok:
                 self.manager.acknowledge(phase, actual, now=now)
-                self.safety_status[phase] = "normal_command_accepted"
+                self.safety_status[phase] = (
+                    "idle_retry_command_accepted" if idle_status else "normal_command_accepted"
+                )
             else:
                 self.safety_status[phase] = "normal_command_unconfirmed"
                 _LOGGER.warning("Phase %s command was not acknowledged", phase)

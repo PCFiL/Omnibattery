@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.6.17] - 2026-12-20
+
+### Zendure feedback and per-phase recovery
+
+- Detect explicit device rejections in HTTP 200 responses. Check the active
+  AC direction and the effective power limit before confirming a command.
+- Prevent ordinary 4000 MIX AC+ phase regulation from accumulating requests
+  against idle feedback. Permit one bounded replacement for a confirmed lost
+  setpoint while local demand persists. Preserve the existing ownership,
+  SOC, power limits, safety stops and reversal checks.
+- Include selected numeric Zendure report fields and the most recent power
+  write separately in downloaded diagnostics. Add discharge requests and
+  blockers alongside charge information.
+- Initialize the config entries registry in the in-process three-phase tests
+  for Home Assistant 2026.12. No firmware or configuration migration is needed.
+
 ## [1.6.16] - 2026-12-15
 
 ### Weekly charge and telemetry
