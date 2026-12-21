@@ -100,7 +100,14 @@ def test_avg_daily_consumption_single_day():
     assert tracker.get_avg_daily_consumption() == pytest.approx(3.0)
 
 
-def test_vacation_forecast_uses_median_of_last_three_valid_nights():
+@pytest.fixture
+def vacation_date(monkeypatch):
+    """Keep these historical night samples inside the observation window."""
+    from homeassistant.util import dt as dt_util
+    monkeypatch.setattr(dt_util, "now", lambda: datetime(2026, 6, 4, tzinfo=timezone.utc))
+
+
+def test_vacation_forecast_uses_median_of_last_three_valid_nights(vacation_date):
     tracker = _make_tracker([])
     tracker._controller.vacation_mode_enabled = True
     tracker._vacation_nights = [
@@ -165,15 +172,16 @@ async def test_exclude_dates_drops_the_day_and_blocks_its_rebuild():
     assert tracker._vacation_store._data["periods"] == tracker._vacation_periods
 
 
-def test_vacation_baseline_ignores_nights_without_three_hours_coverage():
+def test_vacation_baseline_ignores_nights_without_three_hours_coverage(vacation_date):
     tracker = _make_tracker([])
     tracker._vacation_nights = [
         {"date": "2026-06-01", "energy_kwh": 9.0, "coverage_s": 10799.0},
         {"date": "2026-06-02", "energy_kwh": 3.0, "coverage_s": 10800.0},
     ]
     baseline_kw, source = tracker._vacation_baseline_kw()
-    assert baseline_kw == pytest.approx(1.0)
-    assert source == "vacation_night_median"
+    assert tracker._vacation_baseline().median_kw == pytest.approx(1.0)
+    assert baseline_kw == pytest.approx((2 * 0.4 + 1.0) / 3)
+    assert source == "vacation_blend"
 
 
 def test_vacation_baseline_does_not_recurse_through_the_profile_fallback():
@@ -182,7 +190,7 @@ def test_vacation_baseline_does_not_recurse_through_the_profile_fallback():
     While vacation is active that answer *is* the vacation baseline, so the two
     called each other ~140 deep on every entity read and froze the event loop.
     """
-    tracker = _make_tracker([(date(2026, 9, 18), 9.6)])
+    tracker = _make_tracker([(date(2026, 9, 18), 99.956)])
     tracker._controller.vacation_mode_enabled = True
     tracker._vacation_nights = []
     tracker._vacation_periods = []
@@ -201,18 +209,19 @@ def test_vacation_baseline_does_not_recurse_through_the_profile_fallback():
 
     baseline_kw, source = tracker._vacation_baseline_kw()
 
-    assert len(calls) == 1
-    assert calls[0] == pytest.approx(9.6)  # the re-entrant call took the history
-    assert (baseline_kw, source) == (pytest.approx(9.6 / 24.0), "daily_history")
+    assert calls == []  # No recursion or occupied-day fallback, even on first use.
+    assert (baseline_kw, source) == (pytest.approx(9.6 / 24.0), "configured")
+    assert tracker.get_avg_daily_consumption() == pytest.approx(9.6)
 
 
-def test_vacation_baseline_averages_two_valid_nights():
+def test_vacation_baseline_averages_two_valid_nights(vacation_date):
     tracker = _make_tracker([])
     tracker._vacation_nights = [
         {"date": "2026-06-01", "energy_kwh": 3.0, "coverage_s": 10800.0},
         {"date": "2026-06-02", "energy_kwh": 6.0, "coverage_s": 10800.0},
     ]
-    assert tracker._vacation_baseline_kw()[0] == pytest.approx(1.5)
+    assert tracker._vacation_baseline().median_kw == pytest.approx(1.5)
+    assert tracker._vacation_baseline_kw()[0] == pytest.approx((0.4 + 2 * 1.5) / 3)
 
 
 @pytest.mark.asyncio

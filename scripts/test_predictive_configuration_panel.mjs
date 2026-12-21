@@ -35,16 +35,16 @@ async function flush() {
   await nextTurn();
 }
 
-async function mount(t, attributes = {}) {
+async function mount(t, attributes = {}, extra = {}) {
   window.localStorage.clear();
   const calls = [];
   const hass = {
-    states: {[ACTIVE_ID]: {entity_id: ACTIVE_ID, state: "off", attributes: {}},
+    states: {...extra.states, [ACTIVE_ID]: {entity_id: ACTIVE_ID, state: "off", attributes: {}},
       [ID]: {entity_id: ID, state: "on", attributes: {
       predictive_charging_mode: "time_slot", configuration_status: "missing_time_slots",
       configured_windows: [], ...attributes,
     }}},
-    entities: {[ACTIVE_ID]: {entity_id: ACTIVE_ID, platform: "omnibattery",
+    entities: {...extra.entities, [ACTIVE_ID]: {entity_id: ACTIVE_ID, platform: "omnibattery",
                             translation_key: "predictive_charging_active"},
       [ID]: {entity_id: ID, platform: "omnibattery",
                      translation_key: "predictive_charging"}},
@@ -56,7 +56,7 @@ async function mount(t, attributes = {}) {
       assert.equal(message.type, "omnibattery/phase_soc_recovery/get");
       return {entries: []};
     },
-    callService: () => assert.fail("Reading the schedule must not write configuration or power"),
+    callService: extra.callService || (() => assert.fail("Reading the schedule must not write configuration or power")),
   };
   const panel = document.createElement("marstek-venus-panel");
   panel.panel = {config: {domain: "omnibattery"}};
@@ -84,6 +84,46 @@ test("real Control panel: predictive schedule configuration", async t => {
   t.after(async () => {
     document.body.replaceChildren();
     await window.happyDOM.close();
+  });
+
+  await t.test("Vacation estimate and starting load use registered IDs in Control", async t => {
+    const power = "number.garage_vacation_load";
+    const mode = "switch.garage_vacation";
+    const writes = [];
+    const {panel, hass} = await mount(t, {}, {
+      entities: {
+        [power]: {entity_id: power, platform: "omnibattery", translation_key: "vacation_baseline_w"},
+        [mode]: {entity_id: mode, platform: "omnibattery", translation_key: "vacation_mode"},
+      },
+      states: {
+        [power]: {entity_id: power, state: "400", attributes: {
+          min: 10, max: 5000, step: 10, unit_of_measurement: "W",
+        }},
+        [mode]: {entity_id: mode, state: "off", attributes: {
+          vacation_confidence: "initial", vacation_daily_kwh: 9.6,
+          baseline_nights_used: 0, vacation_learned_intervals: 0,
+        }},
+      },
+      callService: (...args) => writes.push(args),
+    });
+    const card = panel.shadowRoot.querySelector('[data-tk="secCommon"]');
+    assert.match(card.textContent, /Puissance initiale en vacances/);
+    const range = card.querySelector('input[type="range"]');
+    assert.equal(range.value, "400");
+    const estimate = card.querySelector(".vacation-estimate");
+    assert.match(estimate.textContent, /Estimation initiale · 9,6 kWh\/jour · 0\/3 nuits/);
+    assert.deepEqual(writes, []);
+    range.value = "350";
+    range.dispatchEvent(new Event("change"));
+    assert.deepEqual(writes, [["number", "set_value", {entity_id: power, value: 350}]]);
+    hass.states[mode] = {entity_id: mode, state: "on", attributes: {
+      vacation_confidence: "learning", vacation_daily_kwh: 7.2,
+      baseline_nights_used: 1, vacation_learned_intervals: 0,
+    }};
+    panel.hass = {...hass};
+    await flush();
+    assert.match(estimate.textContent, /Apprentissage en cours · 7,2 kWh\/jour · 1\/3 nuits/);
+    assert.equal(writes.length, 1);
   });
 
   await t.test("ON with no schedule is visibly blocked without Advanced", async t => {

@@ -11,10 +11,10 @@
 - Hoymiles MS-A2 and HiBattery MQTT models
 
 > [!NOTE]
-> **PCFiL fork (v1.6.18):** This repository includes additional three-phase
+> **PCFiL fork (v1.6.19):** This repository includes additional three-phase
 > predictive charging, EDF Tempo, AROME forecasting and safety improvements
 > beyond the [original ffunes/Omnibattery project](https://github.com/ffunes/Omnibattery).
-> See [fork-specific behaviour](#pcfil-fork-three-phase-predictive-charging-v1618)
+> See [fork-specific behaviour](#pcfil-fork-three-phase-predictive-charging-v1619)
 > and the [changelog](CHANGELOG.md). Features documented on the original
 > project's website may differ from this fork.
 
@@ -61,7 +61,7 @@ Full documentation (configuration, features, entities, troubleshooting) is avail
 
 **[Upstream Omnibattery documentation](https://ffunes.github.io/Omnibattery/)** (general features).
 
-For this fork's additional features, see the [three-phase charging guide below](#pcfil-fork-three-phase-predictive-charging-v1618), [Tempo preview and phase recovery](docs/tempo-preview.md), [EDF Tempo](site-docs/features/edf-tempo.md), [AROME solar forecasts](site-docs/features/arome-solar-forecast.md), and [CHANGELOG.md](CHANGELOG.md).
+For this fork's additional features, see the [three-phase charging guide below](#pcfil-fork-three-phase-predictive-charging-v1619), [Tempo preview and phase recovery](docs/tempo-preview.md), [EDF Tempo](site-docs/features/edf-tempo.md), [AROME solar forecasts](site-docs/features/arome-solar-forecast.md), and [CHANGELOG.md](CHANGELOG.md).
 
 ## Requirements
 
@@ -138,7 +138,7 @@ If the old config entries were deleted from *Settings → Devices & Services* be
 
 After migration, system entities keep their old `marstek_venus_system_*` IDs. If you want to rename them, go to **Settings → Devices & Services → Omnibattery → ⋯ → Recreate entity IDs**. This renames them in-place with history preserved, but any automations, templates, or Energy dashboard entries that reference the old IDs must be updated manually.
 
-## PCFiL fork: three-phase predictive charging (v1.6.18)
+## PCFiL fork: three-phase predictive charging (v1.6.19)
 
 The PCFiL fork keeps the original battery integrations and PD regulation while
 adding EDF Tempo-aware, per-phase **Time Slot** charging. The scenario is three
@@ -147,7 +147,7 @@ and L3**. The ordinary global energy balance remains in use, but no longer
 limits the plan to a single fleet-wide deficit: a genuine shortfall on L3
 can create a phase-local charge reservation even when L2 is already full.
 
-### 1.6.18 — House vacation mode
+### 1.6.19 — House vacation mode
 
 If Home Assistant has `input_boolean.mode_vacances`, use that helper as the
 single house switch. Omnibattery reads it at setup, on reload and on state
@@ -155,10 +155,33 @@ changes. It never writes to the helper, the thermostats or other appliances.
 A missing or temporarily unavailable state preserves the last setting. Without
 the helper, the native **Vacation Mode** switch still works independently.
 
-The forecast uses a separate vacation history for household demand and for
-L1/L2/L3. During the first stay, missing intervals use the overnight estimate.
-The first reliable night needs three hours of observations between 01:00 and
-05:00. A fully learned vacation curve has 96 quarter-hours. Each needs usable
+Set **Vacation starting load** in **Control → Common control** or use
+`number.omnibattery_vacation_baseline_w` (suggested entity ID). The initial
+**400 W** covers the entire house, equivalent to **9.6 kWh over 24 hours**.
+The setting accepts 10–5,000 W in 10 W steps. It persists across restarts.
+It estimates demand and does not command any battery to charge at that power.
+
+Each valid vacation night contributes one third of the weight given to
+measured demand. The measured value is the median of up to three recent
+nightly averages, including earlier stays. Each night needs three hours of
+valid readings between 01:00 and 05:00. Until a quarter-hour has its own
+learned value, a house averaging 250 W on each valid night would use these
+estimates with the default starting load.
+
+| Valid nights | Weight of measured demand | Estimated load | 24-hour estimate |
+| --- | ---: | ---: | ---: |
+| 0 | 0% | 400 W | 9.6 kWh |
+| 1 | 33.3% | 350 W | 8.4 kWh |
+| 2 | 66.7% | 300 W | 7.2 kWh |
+| 3 or more | 100% | 250 W | 6.0 kWh |
+
+The panel shows the learning stage, daily estimate, nights used and learned
+intervals. A newly valid night or an effective change in the starting load
+triggers a new plan and retires the superseded provisional SOC targets.
+Changing the setting leaves the normal plan and learned history intact.
+
+The forecast uses separate vacation history for household demand and for
+L1/L2/L3. A fully learned vacation curve has 96 quarter-hours. Each needs usable
 data from at least three completed dates. The phase planner requires at least
 three completed vacation dates with ten hours of valid 06:00–22:00 readings
 on all three phases. Until then, it uses the global forecast and available
@@ -169,7 +192,9 @@ requires an authorized window. Tempo and weekly full-charge settings, manual
 ownership, EV pause and protective limits stay in force. To verify the change,
 inspect the native switch (suggested ID `switch.omnibattery_vacation_mode`)
 or `data.vacation_learning` in the diagnostics. Look for `active_phase_profile`,
-`vacation_learned_intervals`, `vacation_daily_kwh` and `baseline_source`.
+`vacation_learned_intervals`, `vacation_daily_kwh`, `baseline_source`,
+`configured_baseline_w`, `baseline_nights_used`, `baseline_measured_weight_pct`
+and `vacation_confidence`.
 See [how the two profiles learn](site-docs/features/consumption-estimate.md).
 
 ### Battery charging while the house or EV is consuming power
@@ -372,7 +397,7 @@ For the EDF Tempo setup, authorized grid-charging hours are **22:00–06:00
 Europe/Paris**, including the period across midnight. Charging is evaluated
 at the beginning of the permitted slot and blocked outside that window.
 
-| Situation | Behaviour in v1.6.18 |
+| Situation | Behaviour in v1.6.19 |
 | --- | --- |
 | Entering a configured HC window | Immediate evaluation with current SOC and forecasts |
 | Predictive grid charging **active** | Full re-evaluation after **30 minutes** |

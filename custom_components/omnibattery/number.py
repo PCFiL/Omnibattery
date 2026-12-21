@@ -13,6 +13,9 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
     CONFIG_NUMBER_DEFINITIONS,
+    CONF_VACATION_BASELINE_W,
+    valid_vacation_watts,
+    vacation_watts,
     DYNAMIC_BOUNDS_SYSTEM_POWER,
     DYNAMIC_BOUNDS_SYSTEM_POWER_CAP,
     CONF_ENABLE_SYSTEM_POWER_LIMITS,
@@ -563,6 +566,8 @@ class MarstekConfigNumberEntity(NumberEntity):
     @property
     def native_value(self):
         """Return the current value from config_entry.data, in display units."""
+        if self._key == CONF_VACATION_BASELINE_W:
+            return vacation_watts(self.entry.data)
         default = self._definition["default"]
         if callable(default):
             # The same fleet the controller sizes it to, reported capacities included.
@@ -578,6 +583,18 @@ class MarstekConfigNumberEntity(NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         """Update the value in config_entry.data and hot-reload controller."""
+        if self._key == CONF_VACATION_BASELINE_W:
+            watts = valid_vacation_watts(value)
+            if watts is None:
+                raise ServiceValidationError(
+                    f"Vacation power must be {self.native_min_value}–{self.native_max_value} W "
+                    f"in steps of {self.native_step} W"
+                )
+            from .control.vacation import async_set_vacation_watts
+            controller = self.hass.data[DOMAIN][self.entry.entry_id]["controller"]
+            await async_set_vacation_watts(controller, watts)
+            self.async_write_ha_state()
+            return
         new_data = dict(self.entry.data)
         new_data[self._key] = int(value * self._scale) if self._scale != 1 else value
         self.hass.config_entries.async_update_entry(self.entry, data=new_data)

@@ -122,6 +122,32 @@ CONF_ENABLE_PREDICTIVE_CHARGING = "enable_predictive_charging"
 # measured overnight baseline live in ConsumptionTracker's Store; this flag is
 # kept in the entry so the switch restores before the first control cycle.
 CONF_VACATION_MODE_ENABLED = "vacation_mode_enabled"
+CONF_VACATION_BASELINE_W = "vacation_baseline_w"
+DEFAULT_VACATION_BASELINE_W = 400
+MIN_VACATION_BASELINE_W = 10
+MAX_VACATION_BASELINE_W = 5000
+STEP_VACATION_BASELINE_W = 10
+
+
+def valid_vacation_watts(value):
+    """Return a household setting on the slider grid, or None for bad data."""
+    if isinstance(value, bool):
+        return None
+    try:
+        watts = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if (MIN_VACATION_BASELINE_W <= watts <= MAX_VACATION_BASELINE_W
+            and watts % STEP_VACATION_BASELINE_W == 0):
+        return int(watts)
+    return None
+
+
+def vacation_watts(data):
+    """Never infer zero demand or an occupied-house load from a broken setting."""
+    return valid_vacation_watts(data.get(CONF_VACATION_BASELINE_W)) or DEFAULT_VACATION_BASELINE_W
+
+
 # Whether predictive-charging evaluations (daily/dynamic-pricing evaluation,
 # price-slot start, pre-slot and evening re-evaluations) are announced as
 # persistent notifications. Absent means True so existing installs keep the
@@ -1138,6 +1164,16 @@ DYNAMIC_BOUNDS_SYSTEM_POWER_CAP = "system_power_cap"
 
 # Configuration Number Definitions (for config entities exposed in the UI)
 CONFIG_NUMBER_DEFINITIONS = [
+    {
+        "key": CONF_VACATION_BASELINE_W,
+        "name": "Vacation starting load",
+        "min": MIN_VACATION_BASELINE_W,
+        "max": MAX_VACATION_BASELINE_W,
+        "step": STEP_VACATION_BASELINE_W,
+        "unit": "W",
+        "default": DEFAULT_VACATION_BASELINE_W,
+        "icon": "mdi:home-lightning-bolt-outline",
+    },
     {
         "key": CONF_PD_KP,
         "name": "PD Kp",

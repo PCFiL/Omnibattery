@@ -108,7 +108,15 @@ class PredictiveSocHold:
         # Older stores predate the separate vacation planner. Only normal
         # operation may inherit them. Full-charge owners span both profiles.
         vacation = bool(getattr(self.controller, "vacation_mode_enabled", False))
-        return record.get("full_charge") is True or record.get("vacation", False) is vacation
+        if record.get("full_charge") is True:
+            return True
+        if record.get("vacation", False) is not vacation:
+            return False
+        # A first valid night can replace a provisional target, including
+        # after a restart. Ordinary same-profile solar revisions keep it.
+        return not vacation or record.get("vacation_basis") == getattr(
+            self.controller, "_vacation_plan_key", None
+        )
 
     async def async_refresh(self, now):
         """Prune expired reservations and capture only approved live targets."""
@@ -168,6 +176,7 @@ class PredictiveSocHold:
                         **kept.get(phase, {}), "identity": identity,
                         "until": until, "target_soc": held_target,
                         "vacation": bool(getattr(ctl, "vacation_mode_enabled", False)),
+                        "vacation_basis": getattr(ctl, "_vacation_plan_key", None),
                         "full_charge": bool(
                             kept.get(phase, {}).get("full_charge")
                             or getattr(ctl, "_tempo_charge_active", False)

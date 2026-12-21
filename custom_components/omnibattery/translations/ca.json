@@ -2738,6 +2738,9 @@
       }
     },
     "number": {
+      "vacation_baseline_w": {
+        "name": "Potència inicial de vacances"
+      },
       "surplus_hold_min_saving": {
         "name": "Estalvi mínim de retenció d'excedent"
       },

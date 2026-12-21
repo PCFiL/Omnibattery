@@ -60,6 +60,18 @@ async def test_house_helper_reconciles_real_config_entry_and_detaches(hass, monk
         assert ctl.vacation_mode_enabled and entry.data[CONF_VACATION_MODE_ENABLED]
         assert ctl._consumption_tracker.is_vacation_active()
         monkeypatch.setattr(ctl, "schedule_control_cycle", Mock())
+        from custom_components.omnibattery import number
+        entities = []
+        await number.async_setup_entry(hass, entry, entities.extend)
+        watts, = (e for e in entities if e.translation_key == "vacation_baseline_w")
+        monkeypatch.setattr(watts, "async_write_ha_state", Mock())
+        assert watts.native_value == 400
+        await watts.async_set_native_value(550)
+        await hass.async_block_till_done()
+        assert watts.native_value == entry.data["vacation_baseline_w"] == 550
+        assert ctl._consumption_tracker.vacation_diagnostics()["vacation_daily_kwh"] == 13.2
+        assert ctl._dp_config_dirty_at is None
+        ctl.schedule_control_cycle.assert_called_once()
         hass.states.async_set(HOUSE_VACATION, "off")
         await hass.async_block_till_done()
         assert not entry.data[CONF_VACATION_MODE_ENABLED]

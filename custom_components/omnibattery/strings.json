@@ -2898,6 +2898,9 @@
       }
     },
     "number": {
+      "vacation_baseline_w": {
+        "name": "Vacation starting load"
+      },
       "surplus_hold_min_saving": {
         "name": "Surplus Hold Minimum Saving"
       },

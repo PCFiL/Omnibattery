@@ -2738,6 +2738,9 @@
       }
     },
     "number": {
+      "vacation_baseline_w": {
+        "name": "Grundlast zu Urlaubsbeginn"
+      },
       "surplus_hold_min_saving": {
         "name": "Mindestersparnis Überschussbremse"
       },

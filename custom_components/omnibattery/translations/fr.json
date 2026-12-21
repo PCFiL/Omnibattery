@@ -2914,6 +2914,9 @@
       }
     },
     "number": {
+      "vacation_baseline_w": {
+        "name": "Puissance initiale en vacances"
+      },
       "surplus_hold_min_saving": {
         "name": "Économie minimale de retenue du surplus"
       },

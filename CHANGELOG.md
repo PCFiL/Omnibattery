@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.6.19] - 2026-12-21
+
+### Configurable vacation load and progressive learning
+
+- Start at 400 W for the whole home. Adjust the starting load from the Control
+  panel or the Home Assistant number entity. Occupied nights no longer inflate
+  the first vacation estimate.
+- Use up to three distinct vacation nights to replace the configured value
+  in thirds. Retain learned quarter-hours and phase history across stays.
+- Replan when a night qualifies or the effective setting changes. Retire
+  obsolete provisional SOC holds while preserving weekly and Tempo full charges.
+- Show the learning stage, daily estimate, valid nights and profile coverage in
+  the panel and expose the underlying measurements in diagnostics.
+
 ## [1.6.18] - 2026-12-21
 
 ### House vacation mode and predictive charging

@@ -1,7 +1,9 @@
 """Separate vacation evidence, independent of the normal Recorder backfill."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from math import isfinite
 from statistics import median
 
 from .consumption_profile import (
@@ -19,6 +21,42 @@ MAX_DAYS = 28
 MAX_AGE = timedelta(days=365)
 MIN_DAYS = 3
 RECENT_DAYS = 7
+MIN_NIGHT_SECONDS = 3 * 3600
+BASELINE_NIGHTS = 3
+
+
+@dataclass(frozen=True)
+class VacationBaseline:
+    """Blend the configured whole-house load with up to three distinct nights."""
+
+    configured_w: int
+    dates: tuple[str, ...]
+    median_kw: float | None
+    valid_this_stay: int
+
+    @property
+    def weight(self):
+        return len(self.dates) / BASELINE_NIGHTS
+
+    @property
+    def kw(self):
+        initial = self.configured_w / 1000
+        return (1 - self.weight) * initial + self.weight * (self.median_kw or 0)
+
+    @property
+    def source(self):
+        if not self.dates:
+            return "configured"
+        if len(self.dates) < BASELINE_NIGHTS:
+            return "vacation_blend"
+        return "vacation_night_median" if self.valid_this_stay else "prior_vacation_nights"
+
+    @property
+    def plan_key(self):
+        # A new valid date can retire an old provisional reservation. Meter
+        # noise, a restart and an unused setting change cannot do so.
+        initial = self.configured_w if self.weight < 1 else 0
+        return f"{initial}/{'/'.join(self.dates)}"
 
 
 def ev_learning_paused(controller):
@@ -97,21 +135,35 @@ class VacationProfile:
                         break
             if len(values) >= MIN_DAYS:
                 self.learned[index] = sum(values) / len(values)
-        # Reuse actual absence nights on a subsequent departure. The current
-        # trip's own valid nights take precedence as soon as they exist.
-        nights = []
+        # Index by date: the overnight accumulator and the 96-bin store can
+        # both describe the same night after midnight or a restart.
+        self.nights = {}
         for day in days:
             seconds = sum(day.coverage_s[4:20])
-            if seconds >= 3 * 3600:
-                nights.append(sum(day.energy_kwh[4:20]) * 3600 / seconds)
-                if len(nights) == 3:
+            if MIN_NIGHT_SECONDS <= seconds <= 5 * 3600:
+                self.nights[day.local_date.isoformat()] = sum(day.energy_kwh[4:20]) * 3600 / seconds
+                if len(self.nights) == BASELINE_NIGHTS:
                     break
-        self.prior_night_kw = median(nights) if nights else None
         self._cached_date = today
 
-    def prior_baseline(self, today):
+    def baseline(self, today, records, configured_w):
         self._calculate(today)
-        return self.prior_night_kw
+        current = {}
+        for item in records:
+            try:
+                day = date.fromisoformat(item["date"])
+                seconds = float(item["coverage_s"])
+                energy = float(item["energy_kwh"])
+            except (TypeError, ValueError, KeyError, OverflowError):
+                continue
+            if (today - MAX_AGE <= day <= today
+                    and MIN_NIGHT_SECONDS <= seconds <= 5 * 3600
+                    and isfinite(energy) and energy >= 0):
+                current[day.isoformat()] = energy * 3600 / seconds
+        nights = self.nights | current
+        dates = tuple(sorted(nights)[-BASELINE_NIGHTS:])
+        measured = median(nights[d] for d in dates) if dates else None
+        return VacationBaseline(configured_w, dates, measured, len(current))
 
     def shape(self, today, baseline_kw):
         self._calculate(today)
