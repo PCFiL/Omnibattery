@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.6.18] - 2026-12-21
+
+### House vacation mode and predictive charging
+
+- Follow `input_boolean.mode_vacances` at startup and on state changes. Keep
+  the native switch available for installations without the house helper.
+- Learn a separate household curve and L1/L2/L3 net demand across stays.
+  Exclude EV charging and reject incomplete or unreliable measurements.
+- Recalculate the predictive plan at departure and return. Scope overnight
+  SOC holds to the active profile, including after a Home Assistant restart.
+  Keep mandatory Tempo and weekly full charges independent of vacation mode.
+- Expose the active profile, coverage and estimated vacation demand in
+  diagnostics. Preserve physical energy counters and normal learning history.
+
 ## [1.6.17] - 2026-12-20
 
 ### Zendure feedback and per-phase recovery

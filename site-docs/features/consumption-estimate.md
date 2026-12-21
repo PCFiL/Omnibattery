@@ -20,10 +20,10 @@ This feature is automatic; there is no learning switch to enable.
 
 1. Open the Omnibattery sidebar panel and check that **Home Consumption** follows your household load.
 2. Let the integration collect representative daily use. **Expected Home Consumption Profile** shows when the learned profile is ready.
-3. Turn on **Vacation Mode** on the Omnibattery System device while your normal routine is interrupted. Turn it off when the household returns to normal.
+3. Use `input_boolean.mode_vacances` if it exists. Otherwise use **Vacation Mode** on the Omnibattery System device. Turn it off when the household returns to normal.
 4. To remove a past unusual day, open **Developer tools → Actions**, run **Omnibattery: Exclude consumption days**, and choose the first and last local date to ignore.
 
-Vacation Mode pauses only learning. Physical energy counters, the real-consumption chart, and battery control continue normally. Excluded periods are remembered, so Recorder backfill cannot add them again.
+Vacation Mode pauses normal learning and uses independent vacation profiles. Physical energy counters and the real-consumption chart continue normally. Persisted exclusions keep vacation samples out of normal Recorder backfill.
 
 ![Consumption learning attributes](../assets/screenshots/features/consumption-estimate-attributes.png){ width="700" style="display: block; margin: 0 auto;"}
 
@@ -33,7 +33,7 @@ Vacation Mode pauses only learning. Physical energy counters, the real-consumpti
 - **Daily Home Consumption** accumulates today's household energy and resets at local midnight.
 - **Expected Home Consumption Profile** shows today's forecast and whether its source is the mature learned profile or a fallback estimate.
 - **Current Consumption Profile Capture** shows how much of today's demand has been captured so far.
-- **Vacation Mode** reports the fixed vacation baseline while learning is paused.
+- **Vacation Mode** reports the active profile, overnight baseline, learned quarter-hours and estimated daily vacation energy.
 
 The integration learns both a daily total and a time-of-day pattern. A mature pattern lets Dynamic Pricing reserve energy before an early demand peak while leaving later demand through the next sunrise flexible by price. Solar Charge Delay uses the same remaining-demand forecast, so demand already observed today is not counted twice.
 
@@ -99,7 +99,9 @@ See the [daily operation timeline](daily-operation-timeline.md) to compare learn
 
     Until then, Omnibattery distributes the daily estimate over a temporary household-shaped curve: the lowest demand from `00:00–06:00`, a breakfast lift, greater daytime demand, and the strongest dinner peak. The curve is normalized to preserve the exact daily total, including on daylight saving time transition days. Forecasts adjust today's remaining leg after the first `3 hours`, reach full adjustment at `12:00`, and limit that correction to `30%` of today's remaining forecast so a single spike cannot erase later expected demand. A post-midnight leg uses the next day's profile or the historical hourly rate when the profile is unavailable.
 
-    During Vacation Mode, affected calendar days are omitted from daily history and only affected quarter-hours are omitted from the profile. Forecasts use the median load from the last `3` valid `01:00–05:00` nights, where a night needs `3 hours` of coverage. Before that is available, the fallback order is the learned night profile, daily history divided across the day, then the default estimate. Toggling the switch breaks sample continuity so an interval is never attributed across the mode change.
+    During Vacation Mode, affected calendar days are omitted from daily history and only affected quarter-hours are omitted from the profile. Only samples captured while away train the vacation curve. Each quarter-hour uses the mean of the last three to seven valid observations from distinct completed dates. A missing interval uses the median overnight power from up to three valid nights of this stay. Each night needs three hours of coverage during `01:00–05:00`. The fallback order is earlier vacation nights, the normal overnight profile, the historical daily average divided by 24 and finally the default estimate.
+
+    The separate L1/L2/L3 forecast uses demand after measured solar generation. Each phase needs ten hours of coverage between `06:00` and `22:00` on at least three shared, completed vacation dates. Missing evidence leaves the global planner in control. Both vacation profiles keep up to 28 observation dates within the past 365 days. Switching modes breaks sample continuity, requests a new plan and prevents reuse of the previous profile's overnight SOC reservations. Normal history keeps its existing freshness and retention rules.
 
     **Exclude consumption days** accepts dates from the last `35` days, removes them from the daily history, and masks them from the profile without altering physical counters or Recorder. The same action can be called as:
 

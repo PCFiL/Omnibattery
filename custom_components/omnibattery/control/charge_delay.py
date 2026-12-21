@@ -480,7 +480,7 @@ class ChargeDelayManager:
             start = midnight + timedelta(hours=max(0.0, start_h))
             end = midnight + timedelta(hours=max(0.0, end_h))
             forecast = tracker.forecast_consumption_between(start, end, fallback="legacy_daily")
-            if forecast.source in {"profile", "legacy_daily", "vacation_baseline"}:
+            if forecast.source in {"profile", "legacy_daily", "vacation_baseline", "vacation_profile"}:
                 return forecast
         except Exception as exc:  # noqa: BLE001
             _LOGGER.debug("Charge Delay: profile forecast failed: %s", exc)
@@ -1146,7 +1146,7 @@ class ChargeDelayManager:
                 result = ctrl._consumption_tracker.forecast_consumption_between(
                     start, end, fallback="legacy_daily"
                 )
-                if result.source in {"profile", "vacation_baseline"}:
+                if result.source in {"profile", "vacation_baseline", "vacation_profile"}:
                     return result.energy_kwh
             except Exception:  # noqa: BLE001
                 return None

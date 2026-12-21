@@ -356,7 +356,7 @@ class PricingManager:
         ) <= 1e-9:
             return control_end
         forecast = self._profile_remaining_consumption(now, end)
-        if forecast is None or forecast.source != "profile":
+        if forecast is None or forecast.source not in {"profile", "vacation_profile"}:
             return control_end
         return end
 
@@ -5891,7 +5891,7 @@ class PricingManager:
             forecast = tracker.forecast_consumption_between(
                 start, end, fallback="legacy_daily"
             )
-            if forecast.source in {"profile", "legacy_daily", "vacation_baseline"}:
+            if forecast.source in {"profile", "legacy_daily", "vacation_baseline", "vacation_profile"}:
                 return forecast
         except Exception as exc:  # noqa: BLE001
             _LOGGER.debug("Pricing: profile forecast failed: %s", exc)
@@ -6020,7 +6020,7 @@ class PricingManager:
             )
             consumption_scope = (
                 "remaining_profile"
-                if profile_forecast.source == "profile"
+                if profile_forecast.source in {"profile", "vacation_profile"}
                 else "remaining_fallback"
             )
         else:

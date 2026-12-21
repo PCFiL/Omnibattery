@@ -104,6 +104,12 @@ class PredictiveSocHold:
             or ctl._is_manual_slot_owned(battery)
         )
 
+    def _matches_profile(self, record):
+        # Older stores predate the separate vacation planner. Only normal
+        # operation may inherit them. Full-charge owners span both profiles.
+        vacation = bool(getattr(self.controller, "vacation_mode_enabled", False))
+        return record.get("full_charge") is True or record.get("vacation", False) is vacation
+
     async def async_refresh(self, now):
         """Prune expired reservations and capture only approved live targets."""
         await self._load()
@@ -138,7 +144,7 @@ class PredictiveSocHold:
             record = self.records.get(phase, {})
             stored_soc = valid_soc(record.get("target_soc"))
             if (record.get("identity") == identity and record.get("until") == until
-                    and stored_soc is not None):
+                    and stored_soc is not None and self._matches_profile(record)):
                 kept[phase] = dict(record)
 
             # The handoff map is produced by _handle_predictive_grid_charging,
@@ -158,8 +164,16 @@ class PredictiveSocHold:
                     # Manual/disable still clear the record above, and a
                     # higher accepted target legitimately raises this floor.
                     held_target = max(target, stored_soc) if phase in kept else target
-                    kept[phase] = {**kept.get(phase, {}), "identity": identity,
-                                   "until": until, "target_soc": held_target}
+                    kept[phase] = {
+                        **kept.get(phase, {}), "identity": identity,
+                        "until": until, "target_soc": held_target,
+                        "vacation": bool(getattr(ctl, "vacation_mode_enabled", False)),
+                        "full_charge": bool(
+                            kept.get(phase, {}).get("full_charge")
+                            or getattr(ctl, "_tempo_charge_active", False)
+                            or getattr(ctl, "_weekly_grid_active", False)
+                        ),
+                    }
             if phase in kept:
                 self.status[phase] = {
                     "target_soc": kept[phase]["target_soc"], "until": until,
@@ -209,6 +223,7 @@ class PredictiveSocHold:
         channel = next((c for c in self.channels if c.phase == phase), None)
         if (
             deadline is None or record.get("until") != deadline.isoformat()
+            or not self._matches_profile(record)
             or channel is None or not channel.enabled
             or channel.battery_key != battery.name
             or record.get("identity") != self._identity(channel, battery)
@@ -258,7 +273,8 @@ class PredictiveSocHold:
         """
         record = self.records.get(phase)
         deadline = offpeak_deadline(now)
-        if not record or deadline is None or record.get("until") != deadline.isoformat():
+        if (not record or deadline is None or record.get("until") != deadline.isoformat()
+                or not self._matches_profile(record)):
             return limit_w
         target = valid_soc(record.get("target_soc"))
         if target is None:

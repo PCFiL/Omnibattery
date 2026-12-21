@@ -20,6 +20,7 @@ import logging
 import math
 import statistics
 from datetime import date, datetime, time, timedelta
+from functools import cached_property
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Optional
 from zoneinfo import ZoneInfo
@@ -38,10 +39,10 @@ from .backfill import BackfillToken, RecorderBackfillCoordinator, local_day_boun
 from .consumption_profile import (
     ConsumptionForecast,
     ConsumptionProfileTracker,
-    INTERVAL_COUNT,
     MAX_SAMPLE_GAP_SECONDS,
 )
 from .solar_profile import SolarProfileTracker
+from .vacation_profile import VacationProfile, ev_learning_paused
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -223,6 +224,10 @@ class ConsumptionTracker:
         """Restore the independent quarter-hour profile Store."""
         return await self._consumption_profile.async_load()
 
+    @cached_property
+    def vacation_profile(self):
+        return VacationProfile()
+
     async def load_vacation_state(self) -> None:
         """Restore exclusion periods and valid overnight baseline observations."""
         try:
@@ -241,11 +246,13 @@ class ConsumptionTracker:
                         "energy_kwh": float(item["energy_kwh"]),
                         "coverage_s": float(item["coverage_s"]),
                     }
-                    if record["coverage_s"] > 0 and record["energy_kwh"] >= 0:
+                    if (0 < record["coverage_s"] <= 5 * 3600
+                            and math.isfinite(record["energy_kwh"]) and record["energy_kwh"] >= 0):
                         restored_nights.append(record)
                 except (KeyError, TypeError, ValueError):
                     continue
             self._vacation_nights = restored_nights[-30:]
+            self.vacation_profile.load(data.get("profile_days"), dt_util.now().date())
             await self.async_reconcile_vacation_mode()
         except Exception as exc:  # Store must never prevent entry setup
             _LOGGER.warning("Could not restore vacation learning state: %s", exc)
@@ -258,6 +265,7 @@ class ConsumptionTracker:
             await self._vacation_store.async_save({
                 "periods": self._vacation_periods,
                 "nights": self._vacation_nights[-30:],
+                "profile_days": self.vacation_profile.dump(dt_util.now().date()),
             })
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("Could not save vacation learning state: %s", exc)
@@ -300,7 +308,7 @@ class ConsumptionTracker:
         return None
 
     def _request_vacation_save(self) -> None:
-        """Coalesce high-rate night samples into at most one Store write/5 min."""
+        """Coalesce high-rate vacation samples into one Store write per five minutes."""
         if (
             getattr(self, "_vacation_save_task", None) is not None
             and not self._vacation_save_task.done()
@@ -365,18 +373,23 @@ class ConsumptionTracker:
     def is_vacation_active(self) -> bool:
         return bool(getattr(self._controller, "vacation_mode_enabled", False))
 
-    async def async_reconcile_vacation_mode(self) -> None:
-        """Repair the persisted period after reload or an entry-data update."""
-        now = dt_util.now()
+    def _set_vacation_period(self, enabled: bool, now: datetime) -> None:
+        # A manual date exclusion can follow the open trip in the same list.
         open_period = next(
             (period for period in reversed(self._vacation_periods) if not period.get("end")),
             None,
         )
-        if self.is_vacation_active() and open_period is None:
+        if enabled and open_period is None:
             self._vacation_periods.append({"start": now.isoformat(), "end": None})
+            # Only the current trip's night statistics reset between stays.
             self._vacation_nights = []
-        elif not self.is_vacation_active() and open_period is not None:
+        elif not enabled and open_period is not None:
             open_period["end"] = now.isoformat()
+
+    async def async_reconcile_vacation_mode(self) -> None:
+        """Repair the persisted period after reload or an entry-data update."""
+        now = dt_util.now()
+        self._set_vacation_period(self.is_vacation_active(), now)
         self._prune_vacation_periods(now)
         self._sync_profile_vacation_exclusions()
         await self._save_vacation_state()
@@ -384,18 +397,13 @@ class ConsumptionTracker:
     async def async_set_vacation_mode(self, enabled: bool) -> None:
         """Record a toggle boundary and break both learning integrators."""
         now = dt_util.now()
+        self._set_vacation_period(enabled, now)
         if enabled:
-            if not self._vacation_periods or self._vacation_periods[-1].get("end"):
-                self._vacation_periods.append({"start": now.isoformat(), "end": None})
-                # A fresh holiday must not inherit a prior household-away load.
-                self._vacation_nights = []
             # A vacation affects the complete legacy day even if it began late.
             self._controller._daily_consumption_history = [
                 (day, energy) for day, energy in self._controller._daily_consumption_history
                 if day != now.date()
             ]
-        elif self._vacation_periods and self._vacation_periods[-1].get("end") is None:
-            self._vacation_periods[-1]["end"] = now.isoformat()
         self._household_last_accumulation_time = None
         self._vacation_last_sample_time = None
         self._vacation_last_sample_mono = None
@@ -434,7 +442,7 @@ class ConsumptionTracker:
         )
 
     def _vacation_baseline_kw(self) -> tuple[float, str]:
-        """Return median valid-night load, then prior profile, history, default."""
+        """Prefer measured absence nights, then prior profile, history, default."""
         valid = [item for item in self._vacation_nights
                  if float(item.get("coverage_s", 0.0)) >= VACATION_NIGHT_MIN_COVERAGE_S]
         values = [
@@ -443,6 +451,9 @@ class ConsumptionTracker:
         ]
         if values:
             return statistics.median(values), "vacation_night_median"
+        previous = self.vacation_profile.prior_baseline(dt_util.now().date())
+        if previous is not None:
+            return previous, "prior_vacation_nights"
         # The profile's "legacy_daily" fallback resolves its daily value through
         # ``get_avg_daily_consumption``, which lands back here while vacation is
         # active. Without this guard the pair recursed ~140 deep on every read
@@ -473,9 +484,17 @@ class ConsumptionTracker:
 
     def vacation_diagnostics(self) -> dict[str, Any]:
         baseline_kw, source = self._vacation_baseline_kw()
+        profile = self.vacation_profile
+        shape = profile.shape(dt_util.now().date(), baseline_kw)
+        phases = getattr(self._controller, "_phase_demand_profile", None)
         return {
             "active": self.is_vacation_active(),
             "learning_paused": self.is_vacation_active(),
+            "vacation_sample_days": profile.sample_days,
+            "vacation_learned_intervals": len(profile.learned),
+            "vacation_daily_kwh": round(sum(shape), 3),
+            "vacation_phase_days": len(getattr(phases, "vacation_days", {})),
+            "active_phase_profile": "vacation" if self.is_vacation_active() else "normal",
             "baseline_kw": round(baseline_kw, 4),
             "baseline_daily_kwh": round(baseline_kw * 24.0, 3),
             "baseline_source": source,
@@ -486,17 +505,15 @@ class ConsumptionTracker:
         }
 
     def forecast_consumption_between(self, start: datetime, end: datetime, *, fallback: str = "legacy_daily") -> ConsumptionForecast:
-        """Single forecast API: learned profile normally, constant baseline away."""
+        """Use only the active profile, filling missing away bins from the baseline."""
         if not self.is_vacation_active():
             return self._consumption_profile.forecast_energy_between(
                 start, end, exclude_charging_windows=False, fallback=fallback
             )
-        seconds = max(0.0, end.timestamp() - start.timestamp())
         baseline_kw, source = self._vacation_baseline_kw()
-        energy = baseline_kw * seconds / 3600.0
-        intervals = [baseline_kw * 0.25] * INTERVAL_COUNT
-        return ConsumptionForecast(energy, intervals, "vacation_baseline", False,
-            fallback_reason=source)
+        return self.vacation_profile.forecast(
+            dt_util.now().date(), start, end, baseline_kw, source
+        )
 
     def forecast_consumption_for_date(self, target_date: date, *, fallback: str = "legacy_daily") -> ConsumptionForecast:
         now = dt_util.now()
@@ -1282,7 +1299,9 @@ class ConsumptionTracker:
     def get_avg_daily_consumption(self) -> float:
         """Get average daily consumption from history, with fallback."""
         if self.is_vacation_active():
-            return self._vacation_baseline_kw()[0] * 24.0
+            return sum(self.vacation_profile.shape(
+                dt_util.now().date(), self._vacation_baseline_kw()[0]
+            ))
         history = self._controller._daily_consumption_history
         if history:
             total = sum(c for _, c in history)
@@ -1299,8 +1318,7 @@ class ConsumptionTracker:
         ctrl = self._controller
 
         if self.is_vacation_active():
-            baseline_kw, _source = self._vacation_baseline_kw()
-            return baseline_kw * 24.0
+            return self.get_avg_daily_consumption()
 
         # Recorder learning is scheduled by ``startup_backfill_consumption``.
         # This method is also called from the predictive control path, so it
@@ -2022,7 +2040,9 @@ class ConsumptionTracker:
         profile_mono = monotonic()
         power_kw = self.get_adjusted_home_power_kw()
         if self.is_vacation_active():
-            self._record_vacation_night_sample(power_kw, profile_now, profile_mono)
+            self._record_vacation_night_sample(
+                None if ev_learning_paused(ctrl) else power_kw, profile_now, profile_mono
+            )
             self._household_last_accumulation_time = None
             # Keep the raw capture for the dashboard/timeline. The profile's
             # persistent vacation mask prevents these samples from training.
@@ -2055,7 +2075,7 @@ class ConsumptionTracker:
     def _record_vacation_night_sample(
         self, power_kw: float | None, local_time: datetime, monotonic_time: float
     ) -> None:
-        """Integrate 01:00–05:00 samples into a valid-night baseline record."""
+        """Integrate the away profile and its separate 01:00–05:00 baseline."""
         if local_time.tzinfo is None:
             local_time = local_time.replace(tzinfo=dt_util.now().tzinfo)
         parsed = power_kw if power_kw is not None and math.isfinite(power_kw) and power_kw >= 0 else None
@@ -2069,7 +2089,11 @@ class ConsumptionTracker:
         previous_mono = self._vacation_last_sample_mono
         if previous_time is not None and previous_power is not None and previous_mono is not None:
             elapsed = monotonic_time - previous_mono
-            if 0 < elapsed <= VACATION_NIGHT_SAMPLE_GAP_S:
+            wall_elapsed = local_time.timestamp() - previous_time.timestamp()
+            if (0 < elapsed <= VACATION_NIGHT_SAMPLE_GAP_S
+                    and 0 < wall_elapsed <= VACATION_NIGHT_SAMPLE_GAP_S):
+                self.vacation_profile.record(previous_time, local_time, previous_power, parsed)
+                self._request_vacation_save()
                 # Split at the fixed local night boundaries; date belongs to the
                 # night that starts at 01:00, so no cross-midnight ambiguity.
                 cursor = previous_time
@@ -2093,7 +2117,6 @@ class ConsumptionTracker:
                     record["energy_kwh"] = float(record["energy_kwh"]) + (start_power + end_power) / 2 * coverage / 3600.0
                     record["coverage_s"] = float(record["coverage_s"]) + coverage
                     self._vacation_nights = self._vacation_nights[-30:]
-                    self._request_vacation_save()
         self._vacation_last_sample_time = local_time
         self._vacation_last_sample_mono = monotonic_time
         self._vacation_last_power_kw = parsed

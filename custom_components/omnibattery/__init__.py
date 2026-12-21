@@ -13003,6 +13003,10 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, opened: li
     if controller._solar_t_start is None:
         await consumption_tracker.load_solar_t_start()
 
+    # Resolve the household profile before the initial forecast and timers.
+    from .control.vacation import async_setup_vacation
+    await async_setup_vacation(controller)
+
     # Restore the canonical predictive diagnostics through the pricing flow,
     # before Daily Operation consumes them.  The dashboard is strictly a
     # read-only view and must never use a refresh to rebuild control state.

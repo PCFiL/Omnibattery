@@ -1,18 +1,22 @@
 """Switch platform for the Omnibattery integration."""
 from __future__ import annotations
 
+from datetime import timedelta
 import logging
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_NAME
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .control.vacation import async_set_vacation, vacation_signal
 from .const import (
     DOMAIN,
     CONF_CAPACITY_PROTECTION_ENABLED,
@@ -53,7 +57,6 @@ from .const import (
     CONF_MAX_PRICE_THRESHOLD_ENABLED,
     CONF_DISCHARGE_PRICE_THRESHOLD_ENABLED,
     CONF_ENABLE_PREDICTIVE_CHARGING,
-    CONF_VACATION_MODE_ENABLED,
     CONF_THREE_PHASE_ENABLED,
     NOTIFICATION_ID_PREFIX,
 )
@@ -542,7 +545,7 @@ class BatteryFullChargeVoltageTaperSwitch(SwitchEntity):
         return self.coordinator.battery_device_info
 
 class VacationModeSwitch(SwitchEntity):
-    """Persistently pause consumption learning while the household is away."""
+    """Reflect the house helper or select the vacation profile independently."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry, controller) -> None:
         self.hass = hass
@@ -565,23 +568,26 @@ class VacationModeSwitch(SwitchEntity):
         status = getattr(tracker, "vacation_diagnostics", None)
         return status() if callable(status) else {}
 
-    async def _set_enabled(self, enabled: bool) -> None:
-        self.controller.vacation_mode_enabled = enabled
-        data = dict(self.entry.data)
-        data[CONF_VACATION_MODE_ENABLED] = enabled
-        self.hass.config_entries.async_update_entry(self.entry, data=data)
-        tracker = getattr(self.controller, "_consumption_tracker", None)
-        setter = getattr(tracker, "async_set_vacation_mode", None)
-        if callable(setter):
-            await setter(enabled)
-        self.async_write_ha_state()
-        self.controller.schedule_control_cycle()
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(async_dispatcher_connect(
+            self.hass, vacation_signal(self.entry), self.async_write_ha_state
+        ))
+
+        @callback
+        def refresh_vacation_evidence(_now):
+            if self.is_on:
+                self.async_write_ha_state()
+
+        self.async_on_remove(async_track_time_interval(
+            self.hass, refresh_vacation_evidence, timedelta(minutes=5)
+        ))
 
     async def async_turn_on(self, **kwargs) -> None:
-        await self._set_enabled(True)
+        await async_set_vacation(self.controller, True)
 
     async def async_turn_off(self, **kwargs) -> None:
-        await self._set_enabled(False)
+        await async_set_vacation(self.controller, False)
 
     @property
     def device_info(self):

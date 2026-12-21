@@ -1,8 +1,7 @@
 """Learn phase-local residual daytime energy demand for predictive charging.
 
-This is only an allocator input. The existing global forecast owns the total
-kWh purchased from the grid. A missing or unreliable phase meter always
-falls back to the legacy battery-headroom allocation.
+These data inform the per-phase morning reserves and the allocator. Without
+reliable phase evidence the planner falls back to battery headroom.
 
 The Shelly is a NET grid meter: to avoid training on our own battery commands,
 residual demand = phase grid import - measured battery AC charge (+W) /
@@ -13,13 +12,14 @@ from __future__ import annotations
 
 import logging
 import math
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from ..control.phase_meter_fallback import select_phase_meter
+from .vacation_profile import ev_learning_paused, vacation_dates
 
 _LOGGER = logging.getLogger(__name__)
 PHASES = ("L1", "L2", "L3")
@@ -42,6 +42,7 @@ class PhaseDemandProfile:
         self.controller = controller
         self.store = Store(hass, 1, f"omnibattery_phase_demand_{entry.entry_id}")
         self.days: dict[str, dict[str, dict[str, list[float]]]] = {}
+        self.vacation_days: dict[str, dict[str, dict[str, list[float]]]] = {}
         self._previous: tuple[datetime, dict[str, float]] | None = None
         self._last_saved: datetime | None = None
         self._dirty = False
@@ -55,30 +56,61 @@ class PhaseDemandProfile:
             if saved.get("signature") != self._signature():
                 _LOGGER.info("Phase demand profile: phase meter configuration changed; resetting history")
                 return
-            raw = saved.get("days", {})
-            if not isinstance(raw, dict):
-                return
-            for day, phases in raw.items():
-                try:
-                    dt_util.parse_date(day)
-                    cleaned = {}
-                    for phase in PHASES:
-                        record = phases[phase]
-                        energy, seconds = record["energy"], record["seconds"]
-                        if len(energy) != 24 or len(seconds) != 24:
-                            raise ValueError("invalid bin count")
-                        if any(not math.isfinite(float(v)) or float(v) < 0 for v in energy + seconds):
-                            raise ValueError("invalid profile data")
-                        cleaned[phase] = {
-                            "energy": [float(v) for v in energy],
-                            "seconds": [float(v) for v in seconds],
-                        }
-                    self.days[day] = cleaned
-                except (KeyError, TypeError, ValueError, AttributeError):
-                    continue
+            self.days = self._restore_days(saved.get("days"))
+            self.vacation_days = self._restore_days(saved.get("vacation_days"))
+            if "vacation_days" not in saved:
+                # The former store mixed both modes. Discard ambiguous dates
+                # rather than treating a partly occupied day as a vacation.
+                tracker = getattr(self.controller, "_consumption_tracker", None)
+                if tracker is not None:
+                    for key in list(self.days):
+                        start = datetime.combine(
+                            date.fromisoformat(key), time.min, tzinfo=dt_util.now().tzinfo
+                        )
+                        if tracker._period_intersects(start, start + timedelta(days=1)):
+                            del self.days[key]
+                self._dirty = True
             self._prune()
         except Exception:
             _LOGGER.exception("Phase demand profile: could not restore history")
+
+    @staticmethod
+    def _restore_days(raw):
+        days = {}
+        if not isinstance(raw, dict):
+            return days
+        for day, phases in raw.items():
+            try:
+                key = date.fromisoformat(day).isoformat()
+                cleaned = {}
+                for phase in PHASES:
+                    record = phases[phase]
+                    energy, seconds = record["energy"], record["seconds"]
+                    if not isinstance(energy, list) or not isinstance(seconds, list):
+                        raise ValueError("invalid bins")
+                    if len(energy) != 24 or len(seconds) != 24:
+                        raise ValueError("invalid bin count")
+                    if any(not math.isfinite(float(v)) or float(v) < 0 for v in energy + seconds):
+                        raise ValueError("invalid profile data")
+                    cleaned[phase] = {
+                        "energy": [float(v) for v in energy],
+                        "seconds": [float(v) for v in seconds],
+                    }
+                days[key] = cleaned
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+        return days
+
+    @property
+    def _active_days(self):
+        if getattr(self.controller, "vacation_mode_enabled", False):
+            return self.vacation_days
+        return self.days
+
+    def break_sample(self):
+        """End integration at departure/return even between two meter updates."""
+        self._previous = None
+        self.diagnostics = {"source": "learning"}
 
     def _signature(self):
         runtime = self.controller._phase_runtime
@@ -135,8 +167,13 @@ class PhaseDemandProfile:
         }
 
     def _prune(self):
-        cutoff = (dt_util.now().date() - timedelta(days=DAYS_TO_KEEP)).isoformat()
-        self.days = {day: v for day, v in self.days.items() if day >= cutoff}
+        today = dt_util.now().date()
+        self.vacation_days = {
+            d.isoformat(): self.vacation_days[d.isoformat()]
+            for d in vacation_dates(map(date.fromisoformat, self.vacation_days), today)
+        }
+        cutoff = (today - timedelta(days=DAYS_TO_KEEP)).isoformat()
+        self.days = {day: v for day, v in self.days.items() if cutoff <= day <= today.isoformat()}
 
     def _integrate(self, start: datetime, end: datetime, powers: dict[str, float]):
         # Split at local hour boundaries; timedeltas run in UTC to handle DST.
@@ -152,7 +189,7 @@ class PhaseDemandProfile:
             if seconds <= 0:
                 break
             day = local.date().isoformat()
-            slots = self.days.setdefault(day, self._new_day())
+            slots = self._active_days.setdefault(day, self._new_day())
             for phase in PHASES:
                 slots[phase]["energy"][local.hour] += powers[phase] * seconds / 3600000.0
                 slots[phase]["seconds"][local.hour] += seconds
@@ -162,18 +199,9 @@ class PhaseDemandProfile:
     async def record(self) -> None:
         # EV charging is an exceptional load, not a normal house-demand
         # pattern. Skip it instead of incorrectly sizing tomorrow's P3 SOC.
-        if getattr(self.controller, "ev_charging_pause_enabled", False):
+        if ev_learning_paused(self.controller):
             self._previous = None
             return
-        external = getattr(self.controller, "_external_loads", None)
-        if external is not None:
-            try:
-                _pause, ev_active = external.check_ev_charger_state()
-                if ev_active:
-                    self._previous = None
-                    return
-            except (AttributeError, TypeError, ValueError):
-                pass
         now = dt_util.utcnow()
         powers = self._read_demands(now)
         if powers is None:
@@ -201,6 +229,7 @@ class PhaseDemandProfile:
         try:
             await self.store.async_save({
                 "version": 1, "signature": self._signature(), "days": self.days,
+                "vacation_days": self.vacation_days,
             })
             self._dirty = False
             self._last_saved = dt_util.utcnow()
@@ -220,10 +249,10 @@ class PhaseDemandProfile:
         result = {p: {} for p in PHASES}
         for hour in range(24):
             values = []
-            for day in sorted(self.days, reverse=True):
+            for day in sorted(self._active_days, reverse=True):
                 if day >= today:
                     continue
-                phases = self.days[day]
+                phases = self._active_days[day]
                 if any(phases[p]["seconds"][hour] < 2700 for p in PHASES):
                     continue
                 values.append({
@@ -249,10 +278,10 @@ class PhaseDemandProfile:
             return None
         today = dt_util.now().date().isoformat()
         estimates = []
-        for day in sorted(self.days, reverse=True):
+        for day in sorted(self._active_days, reverse=True):
             if day >= today:
                 continue
-            phases = self.days[day]
+            phases = self._active_days[day]
             if any(
                 sum(phases[p]["seconds"][h] for h in DAYTIME_HOURS) < MIN_DAYTIME_COVERAGE_H * 3600
                 for p in PHASES
