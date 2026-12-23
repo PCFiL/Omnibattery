@@ -627,6 +627,18 @@ def _predictive_charging_info(controller, coordinators) -> dict[str, Any]:
         if isinstance(value, (type(None), bool, int, float, str))
         or callable(getattr(value, "isoformat", None))
     }
+    # Keep the small, numeric phase plan alongside the dispatch and telemetry.
+    # A fleet-wide surplus can hide a single battery's need.
+    for key in (
+        "vacation_phase_reserve_kwh", "phase_daytime_minimum_kwh",
+        "phase_charge_energy_requested_kwh", "phase_charge_energy_targets_kwh",
+    ):
+        values = decision.get(key)
+        if isinstance(values, dict):
+            decision_summary[key] = {
+                name: _rounded_number(value)
+                for name, value in values.items() if isinstance(name, str)
+            }
     targets = {
         getattr(coordinator, "name", str(coordinator)): target
         for coordinator, target in (

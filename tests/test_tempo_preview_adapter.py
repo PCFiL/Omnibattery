@@ -96,6 +96,23 @@ def test_real_dated_arome_curves_produce_three_rows(env):
     assert "phase_profile_learning" in nxt["warnings"]
 
 
+def test_vacation_uses_isolated_shares_and_restores_the_missing_soc_point(env):
+    env.ctl.vacation_mode_enabled = True
+    env.ctl._phase_demand_profile = Obj(
+        vacation_shares_by_hour=lambda: {hour: (.125, .125, .75) for hour in range(6, 22)}
+    )
+    env.profile.shares = Mock(side_effect=AssertionError("Occupied shares in vacation"))
+    env.tracker.forecast_consumption_for_date = lambda day: Obj(
+        intervals_kwh=[.1] * 96, intervals_by_date={}, mature=False, source="vacation_baseline"
+    )
+    for battery, soc in zip(env.ctl.coordinators, (85, 85, 9)):
+        battery.data["battery_soc"] = soc
+    window = build(env, at(hour=22))["current_window"]
+    assert "vacation_phase_shares" in window["quality"]
+    assert [row["needed_battery_kwh"] for row in window["rows"]] == [0, 0, 4.88]
+    assert window["rows"][2]["soc_target"] == 70
+
+
 def test_missing_tomorrow_is_unavailable_not_zero(env):
     del env.values[env.tomorrow]
     nxt = build(env)["next_window"]

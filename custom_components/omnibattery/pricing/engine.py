@@ -3857,15 +3857,24 @@ class PricingManager:
                 and not getattr(self._controller, "_tempo_charge_active", False)
                 and not (callable(weekly_pending) and weekly_pending())
             ):
-                # Batteries do not share stored energy across phases. The
-                # aggregate balance may be positive only because L2 is full,
-                # while L3 will run dry tomorrow. Use *mature* phase-local
-                # 06:00-22:00 residual-demand observations to reserve a minimum
-                # for each battery before distributing the global plan.
-                from .physical_limits import learned_phase_daytime_minimums
+                # Batteries cannot lend stored energy across phases. During
+                # vacation, use the actual planner timeline from the first
+                # night, without inheriting occupied-day consumption.
+                from .physical_limits import (
+                    learned_phase_daytime_minimums, vacation_daytime_demand,
+                )
 
+                vacation_demand = None
+                if (
+                    getattr(self._controller, "vacation_mode_enabled", False)
+                    and forecast.source in {"vacation_baseline", "vacation_profile"}
+                ):
+                    vacation_demand = vacation_daytime_demand(
+                        self._controller, intervals, max(now, min(s.start for s in slots))
+                    )
                 phase_minimums = learned_phase_daytime_minimums(
                     self._controller, eligible, room_kwh, floor_of=floor_of,
+                    vacation_demand=vacation_demand,
                 )
                 if phase_minimums is not None:
                     phase_required = sum(phase_minimums.values())
@@ -3874,8 +3883,13 @@ class PricingManager:
                         for battery, value in phase_minimums.items()
                     }
                     decision_data["phase_daytime_minimum_source"] = (
-                        "learned_net_phase_demand"
+                        "vacation_phase_timeline" if vacation_demand is not None
+                        else "learned_net_phase_demand"
                     )
+                    if vacation_demand is not None:
+                        decision_data["vacation_phase_reserve_kwh"] = {
+                            phase: round(need, 3) for phase, need in vacation_demand.items()
+                        }
                     if phase_required > 1e-6:
                         # Every daytime reserve must be stored before the
                         # authorized HC windows end. These are cumulative
@@ -4289,6 +4303,10 @@ class PricingManager:
         """Apply the active configured-window quota to a Time Slot decision."""
         controller = self._controller
         controller._active_time_slot_quota_kwh = None
+        decision_data.pop("vacation_phase_reserve_kwh", None)
+        decision_data.pop("phase_daytime_minimum_kwh", None)
+        decision_data.pop("phase_daytime_minimum_source", None)
+        decision_data.pop("phase_daytime_deadline", None)
         decision_data.pop("phase_charge_energy_targets_kwh", None)
         decision_data.pop("phase_charge_energy_requested_kwh", None)
         decision_data.pop("phase_charge_shortfall_kwh", None)

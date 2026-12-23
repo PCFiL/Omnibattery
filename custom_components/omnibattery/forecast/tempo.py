@@ -204,6 +204,7 @@ def preview_window(
     reason: str, charge_eff: float, discharge_eff: float, grid_limit_kw: float,
     phase_limit_kw: float, global_budget: Callable | None = None,
     enabled=True, pause=False, floor_pct=0.0, recovery_settings=None, recovery_pending=None,
+    vacation=False,
 ):
     """Return an immutable-input projection and feasibility upper bound.
 
@@ -244,7 +245,10 @@ def preview_window(
                                     charge_eff=charge_eff, discharge_eff=discharge_eff,
                                     index=PHASES.index(b.phase))
         floor_gap = b.capacity * max(b.minimum, floor_pct) / 100 - energy
-        needs.append(min(cap, max(0.0, required - max(0.0, energy - b.floor), floor_gap)))
+        # A vacation reserve must still be usable after restoring a battery
+        # which drifted below its configured minimum.
+        usable_start = energy - b.floor if vacation else max(0.0, energy - b.floor)
+        needs.append(min(cap, max(0.0, required - usable_start, floor_gap)))
     usable = sum(max(0.0, e - b.floor) for b, e in zip(batteries, start_energy) if not b.block)
     capacity = sum(b.ceiling - b.floor for b in batteries if not b.block)
     # The excluded phase still uses grid headroom, but must not create an

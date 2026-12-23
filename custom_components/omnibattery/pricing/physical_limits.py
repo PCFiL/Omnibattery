@@ -10,6 +10,7 @@ import math
 from zoneinfo import ZoneInfo
 
 from ..const import (
+    CHARGE_EFFICIENCY,
     PHASE_CONFIG, PHASE_NOMINAL_VOLTAGE_V, PHASE_BATTERY_POWER_FACTOR,
 )
 from ..control.phase_meter_fallback import select_phase_meter
@@ -24,39 +25,79 @@ def _finite(value, default=None):
     return number if math.isfinite(number) else default
 
 
-def learned_phase_daytime_minimums(controller, coordinators, room_kwh, *, floor_of):
+def vacation_daytime_demand(controller, intervals, first_start):
+    """Stored kWh needed at 06:00, before deducting each battery's own SOC.
+
+    Only use the coming HP period. The planner already applied the dated PV
+    curve, margin, exclusions and discharge blocks. Walk backwards so later
+    sunshine cannot erase a morning shortage. Only surplus PV incurs storage
+    losses, and a phase cannot spend another phase's surplus.
+    """
+    from ..control.predictive_soc_hold import offpeak_deadline
+
+    aware = first_start if first_start.tzinfo else first_start.replace(tzinfo=ZoneInfo("Europe/Paris"))
+    dawn = offpeak_deadline(aware)
+    if dawn is None:
+        return None
+    if first_start.tzinfo is None:
+        dawn = dawn.replace(tzinfo=None)
+    end = dawn.replace(hour=22)
+    daytime = [item for item in intervals if dawn <= item.start and item.end <= end]
+    # A missing dated forecast can limit the evening horizon to sunrise.
+    # Preserve the mature net-history fallback until the next complete plan.
+    if not daytime or daytime[0].start != dawn or daytime[-1].end != end:
+        return None
+    profile = getattr(controller, "_phase_demand_profile", None)
+    read_shares = getattr(profile, "vacation_shares_by_hour", None)
+    shares = read_shares() if callable(read_shares) else {}
+    need = {"L1": 0.0, "L2": 0.0, "L3": 0.0}
+    for item in reversed(daytime):
+        weights = shares.get(item.start.hour, (1 / 3,) * 3)
+        for phase, share in zip(need, weights):
+            net = item.consumption_kwh * share - item.solar_kwh / 3
+            need[phase] = max(0.0, need[phase] + (net if net >= 0 else net * CHARGE_EFFICIENCY))
+    return need
+
+
+def learned_phase_daytime_minimums(
+    controller, coordinators, room_kwh, *, floor_of, vacation_demand=None,
+):
     """Per-phase HC reserve needed for the next day's net-of-PV demand.
 
     The 06:00–22:00 residual demand model is already trained on (grid minus
     battery AC) per phase, *after* actual solar production. Never subtract
     tomorrow's global PV forecast again, or credit another phase's battery.
-    Require a complete, mature three-phase history: unknown is not zero.
+    In vacation mode a time-resolved projection can supply this net demand
+    even before historical phase observations have reached maturity.
     This is a planning request, never an authorization to command hardware.
     """
     runtime = getattr(controller, "_phase_runtime", None)
     profile = getattr(controller, "_phase_demand_profile", None)
     forecast_fn = getattr(profile, "forecast_daytime", None)
     channels = getattr(runtime, "channels", ()) or ()
+    enabled = [channel for channel in channels if getattr(channel, "enabled", False)]
     phase_by_name = {
-        channel.battery_key: channel.phase
-        for channel in channels if getattr(channel, "enabled", False)
+        channel.battery_key: channel.phase for channel in enabled
     }
     if (
         len(coordinators) != 3
         or len(room_kwh) != 3
+        or len(enabled) != 3
         or set(phase_by_name.values()) != {"L1", "L2", "L3"}
         or {getattr(c, "name", None) for c in coordinators} != set(phase_by_name)
-        or not callable(forecast_fn)
+        or (vacation_demand is None and not callable(forecast_fn))
     ):
         return None
     try:
-        forecast = forecast_fn()
+        forecast = vacation_demand if vacation_demand is not None else forecast_fn()
         if not isinstance(forecast, dict) or set(forecast) != {"L1", "L2", "L3"}:
             return None
         if any(_finite(forecast[p]) is None or float(forecast[p]) < 0 for p in forecast):
             return None
         needs = {}
         for c, room in zip(coordinators, room_kwh):
+            if vacation_demand is not None and not getattr(c, "is_available", False):
+                return None
             capacity = float(c.data["battery_total_energy"])
             soc = float(c.data["battery_soc"])
             floor = float(floor_of(c))
@@ -68,7 +109,11 @@ def learned_phase_daytime_minimums(controller, coordinators, room_kwh, *, floor_
             ):
                 return None
             phase = phase_by_name[c.name]
-            usable = max(0.0, (soc - floor) / 100.0 * capacity)
+            usable = (soc - floor) / 100.0 * capacity
+            # At 9% with a 10% floor, the first point bought from the grid
+            # restores the floor, it cannot also cover tomorrow's load.
+            if vacation_demand is None:
+                usable = max(0.0, usable)
             needs[c] = min(room, max(0.0, float(forecast[phase]) - usable))
         return needs
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):

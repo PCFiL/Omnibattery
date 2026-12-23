@@ -322,6 +322,10 @@ def build_snapshot(hass, entry, controller, profile, now):
     else:
         failure = None
     forecasts = {}
+    vacation = bool(getattr(controller, "vacation_mode_enabled", False))
+    phase_history = getattr(controller, "_phase_demand_profile", None)
+    vacation_split = getattr(phase_history, "vacation_shares_by_hour", None)
+    vacation_weights = vacation_split() if vacation and callable(vacation_split) else {}
     for key, window in (("current_window", current), ("next_window", upcoming)):
         if window is None:
             result[key] = None
@@ -357,7 +361,13 @@ def build_snapshot(hass, entry, controller, profile, now):
                 if value is None:
                     raise MissingForecast("consumption_profile_invalid")
                 demand = value * (end - start).total_seconds() / 900
-                weights, share_source = profile.shares(start)
+                if vacation:
+                    # The normal preview profile can contain occupied days.
+                    # Use the same isolated shares as the HC planner.
+                    weights = vacation_weights.get(local.hour, (1 / 3,) * 3)
+                    share_source = "vacation_phase_shares"
+                else:
+                    weights, share_source = profile.shares(start)
                 quality.add(share_source)
                 if not forecast.mature:
                     quality.add("household_profile_fallback")
@@ -389,7 +399,7 @@ def build_snapshot(hass, entry, controller, profile, now):
             preview = preview_window(now=now, window=window, batteries=batteries,
                 items=items, reason=reason, charge_eff=charge_eff, discharge_eff=discharge_eff,
                 grid_limit_kw=grid / 1000, phase_limit_kw=phase / 1000,
-                global_budget=_shared_budget, enabled=enabled,
+                global_budget=_shared_budget, enabled=enabled, vacation=vacation,
                 pause=bool(getattr(controller, "ev_charging_pause_enabled", False)), floor_pct=floor,
                 recovery_settings={p: settings_for(entry, p) for p in PHASES},
                 recovery_pending={p: bool(

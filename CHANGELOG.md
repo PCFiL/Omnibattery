@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.6.20] - 2026-12-23
+
+### Vacation charging on three independent phases
+
+- Reserve energy for each phase from the first vacation night. Two charged
+  batteries can no longer hide a third battery's projected daytime deficit
+  when the Time Slot planner has a complete 06:00–22:00 timeline.
+- Apply the solar curve in time order. A sunny afternoon can cover evening
+  use while the morning still needs energy from the previous night.
+- Start with equal shares of the whole-house load. Learn the split from
+  vacation measurements and use the same shares in the Tempo preview.
+- Report the required reserve, remaining charge and feasible allocation
+  in the predictive charging sensor and the downloadable diagnostics.
+
 ## [1.6.19] - 2026-12-21
 
 ### Configurable vacation load and progressive learning

@@ -11,10 +11,10 @@
 - Hoymiles MS-A2 and HiBattery MQTT models
 
 > [!NOTE]
-> **PCFiL fork (v1.6.19):** This repository includes additional three-phase
+> **PCFiL fork (v1.6.20):** This repository includes additional three-phase
 > predictive charging, EDF Tempo, AROME forecasting and safety improvements
 > beyond the [original ffunes/Omnibattery project](https://github.com/ffunes/Omnibattery).
-> See [fork-specific behaviour](#pcfil-fork-three-phase-predictive-charging-v1619)
+> See [fork-specific behaviour](#pcfil-fork-three-phase-predictive-charging-v1620)
 > and the [changelog](CHANGELOG.md). Features documented on the original
 > project's website may differ from this fork.
 
@@ -61,7 +61,7 @@ Full documentation (configuration, features, entities, troubleshooting) is avail
 
 **[Upstream Omnibattery documentation](https://ffunes.github.io/Omnibattery/)** (general features).
 
-For this fork's additional features, see the [three-phase charging guide below](#pcfil-fork-three-phase-predictive-charging-v1619), [Tempo preview and phase recovery](docs/tempo-preview.md), [EDF Tempo](site-docs/features/edf-tempo.md), [AROME solar forecasts](site-docs/features/arome-solar-forecast.md), and [CHANGELOG.md](CHANGELOG.md).
+For this fork's additional features, see the [three-phase charging guide below](#pcfil-fork-three-phase-predictive-charging-v1620), [Tempo preview and phase recovery](docs/tempo-preview.md), [EDF Tempo](site-docs/features/edf-tempo.md), [AROME solar forecasts](site-docs/features/arome-solar-forecast.md), and [CHANGELOG.md](CHANGELOG.md).
 
 ## Requirements
 
@@ -138,7 +138,7 @@ If the old config entries were deleted from *Settings → Devices & Services* be
 
 After migration, system entities keep their old `marstek_venus_system_*` IDs. If you want to rename them, go to **Settings → Devices & Services → Omnibattery → ⋯ → Recreate entity IDs**. This renames them in-place with history preserved, but any automations, templates, or Energy dashboard entries that reference the old IDs must be updated manually.
 
-## PCFiL fork: three-phase predictive charging (v1.6.19)
+## PCFiL fork: three-phase predictive charging (v1.6.20)
 
 The PCFiL fork keeps the original battery integrations and PD regulation while
 adding EDF Tempo-aware, per-phase **Time Slot** charging. The scenario is three
@@ -147,7 +147,7 @@ and L3**. The ordinary global energy balance remains in use, but no longer
 limits the plan to a single fleet-wide deficit: a genuine shortfall on L3
 can create a phase-local charge reservation even when L2 is already full.
 
-### 1.6.19 — House vacation mode
+### 1.6.20 — House vacation mode
 
 If Home Assistant has `input_boolean.mode_vacances`, use that helper as the
 single house switch. Omnibattery reads it at setup, on reload and on state
@@ -182,10 +182,27 @@ Changing the setting leaves the normal plan and learned history intact.
 
 The forecast uses separate vacation history for household demand and for
 L1/L2/L3. A fully learned vacation curve has 96 quarter-hours. Each needs usable
-data from at least three completed dates. The phase planner requires at least
-three completed vacation dates with ten hours of valid 06:00–22:00 readings
-on all three phases. Until then, it uses the global forecast and available
-battery capacity without importing occupied-day phase requirements.
+data from at least three completed dates.
+
+**From the first vacation night**, Time Slot charging can reserve energy for
+each phase independently. With a complete 06:00–22:00 forecast, the planner
+uses the timing of solar production to cover the morning and any remaining
+evening deficit. It assumes balanced three-phase PV and initially divides the
+house load equally. Valid vacation readings gradually replace this split.
+Only energy above each battery's minimum SOC is available to its own phase.
+If the evening forecast ends at sunrise, the existing net-demand fallback
+applies until the planner can evaluate the full day.
+
+Inspect `binary_sensor.omnibattery_predictive_charging_active` or
+`data.predictive_charging.decision` in the diagnostics. When
+`phase_daytime_minimum_source` is `vacation_phase_timeline`, the following
+values explain what the planner requested.
+
+| Attribute | Meaning |
+| --- | --- |
+| `vacation_phase_reserve_kwh` | Usable energy needed at 06:00 on L1, L2 and L3 |
+| `phase_daytime_minimum_kwh` | Minimum to store per battery after accounting for its SOC and remaining room |
+| `phase_charge_energy_targets_kwh` | Energy allocated to each battery in the active window after power and time limits |
 
 Departure and return request an immediate new plan. Grid charging still
 requires an authorized window. Tempo and weekly full-charge settings, manual
@@ -361,9 +378,9 @@ not migrate to upstream 2.0's schema 22 or change EV pause priority. See the
 1. The consumption tracker provides a learned profile, and the predictive
    planner evaluates the current SOC, remaining battery headroom, household
    consumption, solar forecast and safety margin.
-2. For a complete, mature three-phase PD configuration, a **separate daytime
-   net-demand forecast** is computed for L1, L2 and L3. The model uses
-   residual demand *after measured PV*, not gross house consumption.
+2. In normal mode, a fully configured three-phase system with sufficient
+   history uses **daytime net demand** after measured PV for each phase.
+   Vacation mode uses the forecast and load shares described above.
 3. A per-phase minimum is reserved **before** the remaining global energy
    budget is distributed. The same energy is not added twice; an L3 requirement
    cannot be funded by energy stored on L1/L2.
@@ -378,7 +395,7 @@ the following night's windows. A high aggregate solar forecast cannot cancel
 a learned phase-local need that is already net of PV. Household consumption
 fed directly by the grid during charging does not replace that stored energy.
 
-Phase history is stored for up to 28 days. At least **three completed days**
+Normal phase history is stored for up to 28 days. At least **three completed days**
 with at least **10 hours of valid 06:00–22:00 measurements on all three
 phases** are required for mature daytime predictions. Up to seven eligible
 recent days contribute to the average. EV charging identified by Omnibattery
@@ -397,7 +414,7 @@ For the EDF Tempo setup, authorized grid-charging hours are **22:00–06:00
 Europe/Paris**, including the period across midnight. Charging is evaluated
 at the beginning of the permitted slot and blocked outside that window.
 
-| Situation | Behaviour in v1.6.19 |
+| Situation | Behaviour in v1.6.20 |
 | --- | --- |
 | Entering a configured HC window | Immediate evaluation with current SOC and forecasts |
 | Predictive grid charging **active** | Full re-evaluation after **30 minutes** |

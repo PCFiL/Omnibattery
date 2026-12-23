@@ -21,6 +21,24 @@ Une donnée manquante reste **— kWh / Indisponible**, jamais un faux zéro.
 Les batteries sont rapprochées des prévisions par entrée HA et identité/phase ;
 un nom modifié par l'utilisateur ne doit pas mélanger deux installations.
 
+## Prévision en mode vacances
+
+Depuis la version 1.6.20, la prévision et la charge prédictive utilisent la
+même répartition de la consommation entre L1, L2 et L3. Au départ, les 400 W
+de la maison représentent environ 133 W par phase. Omnibattery affine cette
+répartition à partir des mesures en mode vacances. Le calcul suppose une
+production solaire équilibrée sur les trois phases.
+
+Si AROME prévoit du soleil à partir de 10 h, chaque batterie doit encore
+couvrir les besoins de sa phase de 6 h à 10 h. La réserve tient aussi compte
+des besoins du soir que le surplus solaire prévu ne pourra pas couvrir.
+Les consignes restent soumises aux horaires autorisés et aux protections.
+
+Dans les diagnostics, `data.predictive_charging.decision` indique la réserve
+utile à 6 h dans `vacation_phase_reserve_kwh` et le minimum à recharger par
+batterie dans `phase_daytime_minimum_kwh`. La puissance réellement mesurée
+figure dans `data.predictive_charging.batteries`, sous `telemetry`.
+
 ## Recharge minimale indépendante par phase
 
 Dans **Omnibattery → Contrôle → Recharge minimale par phase · heures creuses**,
