@@ -40,6 +40,9 @@ from .consumption_profile import (
     ConsumptionProfileTracker,
     INTERVAL_COUNT,
     MAX_SAMPLE_GAP_SECONDS,
+    _as_timestamp,
+    _interval_index,
+    _local_segments,
 )
 from .solar_profile import SolarProfileTracker
 from .vacation_profile import MIN_NIGHT_SECONDS, VacationProfile, ev_learning_paused
@@ -486,16 +489,92 @@ class ConsumptionTracker:
             "excluded_periods": list(self._vacation_periods),
         }
 
+    # Replaced, never mutated. An announced load is not a training sample.
+    _extra_consumption: dict[date, tuple[datetime, datetime, float]] = {}
+
+    def pending_extra_consumption(self) -> dict[date, tuple[datetime, datetime, float]]:
+        """Announced extras whose hours are not over yet."""
+        now = dt_util.now()
+        return {
+            day: extra for day, extra in self._extra_consumption.items() if extra[1] > now
+        }
+
+    async def async_set_extra_consumption(
+        self, start: datetime, end: datetime, energy_kwh: float
+    ) -> None:
+        """Expect ``energy_kwh`` on top of the usual load; 0 removes the day's extra."""
+        extras = self.pending_extra_consumption()
+        extras.pop(start.date(), None)
+        if energy_kwh > 0:
+            extras[start.date()] = (start, end, energy_kwh)
+        self._extra_consumption = extras
+        # The delay only redoes its energy balance when the solar forecast moves.
+        self._controller._charge_delay_forecast_cache = None
+        await self.save_consumption_history()
+        _LOGGER.info("Extra consumption from %s to %s: %.2f kWh", start, end, energy_kwh)
+
+    def _add_extra_consumption(
+        self, forecast: ConsumptionForecast, start: datetime, end: datetime
+    ) -> None:
+        """Add the announced extras, each shaped like the usual load of its hours."""
+        tz = self._consumption_profile._timezone()
+        start_ts = _as_timestamp(start if start.tzinfo else start.replace(tzinfo=tz))
+        end_ts = _as_timestamp(end if end.tzinfo else end.replace(tzinfo=tz))
+        for extra_start, extra_end, energy_kwh in self._extra_consumption.values():
+            if extra_end.timestamp() <= start_ts or extra_start.timestamp() >= end_ts:
+                continue
+            extra_start = extra_start.astimezone(tz)
+            extra_end = extra_end.astimezone(tz)
+            usual = self._usual_consumption_between(extra_start, extra_end)
+            segments = [
+                (seg_start, seg_end, mid.date(), _interval_index(mid.time()))
+                for seg_start, seg_end, mid in _local_segments(extra_start, extra_end)
+            ]
+            weights = [
+                usual.intervals_by_date[day][index] * (seg_end - seg_start)
+                for seg_start, seg_end, day, index in segments
+            ]
+            if sum(weights) <= 0.0:
+                weights = [seg_end - seg_start for seg_start, seg_end, _, _ in segments]
+            total = sum(weights)
+            # The planner visits the nominal bin twice when clocks go back.
+            # Store that bin once, but count both physical intervals below.
+            dated_bins = set()
+            for (seg_start, seg_end, day, index), weight in zip(segments, weights):
+                share = energy_kwh * weight / total
+                if day in forecast.intervals_by_date and (day, index) not in dated_bins:
+                    forecast.intervals_by_date[day][index] += share
+                    dated_bins.add((day, index))
+                inside = min(seg_end, end_ts) - max(seg_start, start_ts)
+                if inside > 0.0:
+                    share *= inside / (seg_end - seg_start)
+                    forecast.intervals_kwh[index] += share
+                    forecast.energy_kwh += share
+                    forecast.extra_kwh += share
+
     def forecast_consumption_between(self, start: datetime, end: datetime, *, fallback: str = "legacy_daily") -> ConsumptionForecast:
+        """Single forecast API: the usual load plus the extras the user announced."""
+        forecast = self._usual_consumption_between(start, end, fallback=fallback)
+        if self._extra_consumption:
+            self._add_extra_consumption(forecast, start, end)
+        return forecast
+
+    def _usual_consumption_between(self, start: datetime, end: datetime, *, fallback: str = "legacy_daily") -> ConsumptionForecast:
         """Use only the active profile, filling missing away bins from the baseline."""
         if not self.is_vacation_active():
             return self._consumption_profile.forecast_energy_between(
                 start, end, exclude_charging_windows=False, fallback=fallback
             )
         baseline_kw, source = self._vacation_baseline_kw()
-        return self.vacation_profile.forecast(
+        forecast = self.vacation_profile.forecast(
             dt_util.now().date(), start, end, baseline_kw, source
         )
+
+        forecast.intervals_by_date = {
+            start.date() + timedelta(days=offset): list(forecast.intervals_kwh)
+            for offset in range((end.date() - start.date()).days + 1)
+        }
+        return forecast
 
     def forecast_consumption_for_date(self, target_date: date, *, fallback: str = "legacy_daily") -> ConsumptionForecast:
         now = dt_util.now()
@@ -583,6 +662,10 @@ class ConsumptionTracker:
                     for d, c in self._controller._daily_consumption_history
                 ],
                 "grid_at_min_soc_kwh": self._controller._daily_grid_at_min_soc_kwh,
+                "extra_consumption": [
+                    (start.isoformat(), end.isoformat(), energy_kwh)
+                    for start, end, energy_kwh in self.pending_extra_consumption().values()
+                ],
             }
             await self._consumption_store.async_save(data)
         except Exception as e:
@@ -592,6 +675,21 @@ class ConsumptionTracker:
         """Load consumption history from HA Store. Returns True if data was loaded."""
         try:
             data = await self._consumption_store.async_load()
+            # A damaged optional override must not discard consumption history.
+            self._extra_consumption = {}
+            rows = (data or {}).get("extra_consumption", [])
+            for row in rows if isinstance(rows, list) else ():
+                try:
+                    raw_start, raw_end, kwh = row
+                    start = datetime.fromisoformat(raw_start)
+                    end = datetime.fromisoformat(raw_end)
+                    energy = float(kwh)
+                    if (start.tzinfo and end.tzinfo and 0 < energy <= 100
+                            and 0 < end.timestamp() - start.timestamp() <= 25 * 3600
+                            and end > dt_util.now()):
+                        self._extra_consumption[start.date()] = (start, end, energy)
+                except (TypeError, ValueError, OverflowError):
+                    continue
             if data and "grid_at_min_soc_kwh" in data:
                 # This accumulator has its own measurement scope and remains
                 # valid when legacy windowed household history is invalidated.

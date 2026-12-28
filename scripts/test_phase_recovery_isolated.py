@@ -4,6 +4,7 @@ Real phase planner, meter validation, runtime, recovery policy and storage
 manager code execute. HA Store, callback and clock imports are placeholders;
 the tests replace persistence and hardware writes. This is NOT a full HA test.
 """
+import importlib.util
 import sys
 import types
 from pathlib import Path
@@ -31,9 +32,16 @@ sys.modules["homeassistant.core"].callback = lambda fn: fn
 sys.modules["homeassistant.helpers.storage"].Store = object
 sys.modules["homeassistant.util.dt"].now = lambda: datetime.now(timezone.utc)
 sys.modules["homeassistant.util.dt"].utcnow = lambda: datetime.now(timezone.utc)
-const = types.ModuleType("custom_components.omnibattery.const")
-const.DOMAIN = "omnibattery"
+
+# Use the actual grace period, power thresholds and domain without importing
+# the HA-dependent register definitions in the full constants package.
+spec = importlib.util.spec_from_file_location(
+    "custom_components.omnibattery.const",
+    ROOT / "custom_components/omnibattery/const/integration_const.py",
+)
+const = importlib.util.module_from_spec(spec)
 sys.modules[const.__name__] = const
+spec.loader.exec_module(const)
 
 # Load only the dependency-free driver contract. Importing the complete
 # package would initialise all the HA and Modbus hardware drivers.

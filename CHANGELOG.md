@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.6.21] - 2026-12-28
+
+### Independent phase control and charging forecasts
+
+- Hold repeated meter corrections per source and phase. Limit startup
+  overshoot and derivative reversals while preserving the MIX AC+ retry.
+- Plan grid charging with each battery's sustained power after three
+  qualifying runs. Keep the configured ceiling for solar absorption.
+- Try a bounded stop on unload after a failed poll. Preserve backup power
+  and restore startup grace after manual control.
+- Show a distinct unconfigured status when no phase is protected.
+- Record response times and measured conversion efficiency for diagnostics.
+- Allow a dated household energy adjustment with
+  `omnibattery.set_extra_consumption`, including vacation forecasts.
+- Estimate time to the charge target or discharge floor on each battery card.
+  Reset estimates after a pause and account for full-charge windows.
+
+[French guide, behaviour and upstream changes](site-docs/backport-1.6.21.md)
+
 ## [1.6.20] - 2026-12-23
 
 ### Vacation charging on three independent phases

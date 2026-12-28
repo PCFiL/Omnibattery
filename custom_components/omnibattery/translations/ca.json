@@ -1753,6 +1753,7 @@
         "name": "Estat de la Protecció Trifàsica",
         "state": {
           "disabled": "Desactivada",
+          "not_configured": "Sense configurar",
           "active": "Activa",
           "limiting": "Limitant bateries",
           "degraded": "Degradada / mode segur"
@@ -2908,11 +2909,36 @@
     "exclude_days_too_old": {
       "message": "L'aprenentatge de consum només conserva els darrers {days} dies, així que ja no es pot excloure un dia més antic."
     },
+    "extra_consumption_past": {
+      "message": "Aquest horari ja ha passat."
+    },
     "manual_control_required": {
       "message": "{battery} està sota control automàtic, així que Force Mode i els punts de consigna de càrrega/descàrrega es reescriuen a cada cicle de control. Activa el mode manual (per a tot el sistema o per a aquesta bateria) abans de donar-li ordres directament."
     }
   },
   "services": {
+    "set_extra_consumption": {
+      "name": "Indica consum addicional",
+      "description": "Suma energia al consum previst de la casa en un dia concret, per exemple si venen convidats. El pla de càrrega es recalcula amb ella, així que indica-la abans que acabin les hores barates. L'aprenentatge de consum continua fent servir el consum real.",
+      "fields": {
+        "date": {
+          "name": "Data",
+          "description": "Dia local amb el consum addicional. Cada dia desa un sol valor: tornar-lo a indicar el substitueix."
+        },
+        "energy_kwh": {
+          "name": "Energia addicional",
+          "description": "Només l'energia que se suma al consum habitual. 0 esborra el consum addicional d'aquell dia."
+        },
+        "start_time": {
+          "name": "Hora d'inici",
+          "description": "Quan comença el consum addicional. Si s'omet, al començament del dia, o ara si el dia és avui."
+        },
+        "end_time": {
+          "name": "Hora de fi",
+          "description": "Quan acaba el consum addicional. Si s'omet, al final del dia. Una hora anterior a la d'inici es pren com del dia següent."
+        }
+      }
+    },
     "exclude_consumption_days": {
       "name": "Exclou dies de consum",
       "description": "Deixa fora del consum après dies locals sencers, per a un dia que no representa l'habitatge: una aturada del comptador, un esdeveniment puntual, una absència. Els comptadors físics i l'historial no es toquen; només l'aprenentatge ignora aquests dies. L'exclusió es desa, de manera que un backfill posterior del Recorder no els pot reincorporar.",

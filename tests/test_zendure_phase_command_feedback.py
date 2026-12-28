@@ -584,7 +584,10 @@ async def test_mix_pro_does_not_inherit_the_mix_ac_recovery(zendure_night):
     for _ in range(4):
         await state.tick(seconds=5)
     for session in state.sessions[:2]:
-        assert _requests(session) == [0, -450, -900, -1350]
+        # A repeated reading now leaves a silent PRO at the initial demand
+        # (#1083). It must never receive the MIX AC+ reset/retry sequence.
+        assert _requests(session) == [0, -450]
+    assert not state.controller._phase_runtime._idle_retried
     assert _requests(state.sessions[2]) == [0]
 
 

@@ -409,6 +409,35 @@ def _driver_info(coordinator) -> dict[str, Any]:
     return info
 
 
+def _power_profile_info(controller, coordinator) -> dict[str, Any]:
+    """Measured efficiency per power level, with what is needed to compare units."""
+    profile = getattr(controller, "_power_profile", None)
+    if profile is None or not coordinator.capabilities.dc_power_measured:
+        return {}
+    data = coordinator.data or {}
+    return _json_safe({
+        "firmware": getattr(coordinator.driver, "software_version", lambda _: None)(data) or data.get("ems_version"),
+        "max_charge_power_w": coordinator.max_charge_power,
+        "max_discharge_power_w": coordinator.max_discharge_power,
+        **profile.diagnostics(coordinator.device_key),
+    })
+
+
+def _power_timing_info(controller, coordinator) -> dict[str, Any]:
+    """Measured response times, next to the ones the driver declares."""
+    timing = getattr(controller, "_power_timing", None)
+    if timing is None or not getattr(coordinator.capabilities, "supports_power_setpoint", True):
+        return {}
+    caps = coordinator.capabilities
+    return _json_safe({
+        "declared": {
+            key: getattr(caps, key)
+            for key in ("actuator_latency_s", "readback_latency_s", "engage_grace_s")
+        },
+        **timing.diagnostics(coordinator.device_key),
+    })
+
+
 def _tracker_info(controller, coordinator) -> dict[str, Any]:
     """Non-responsive exclusion state for one battery (side-effect free)."""
     tracker = getattr(controller, "_non_responsive", None)
@@ -1179,6 +1208,8 @@ async def async_get_config_entry_diagnostics(
             "health": coord.health_snapshot(),
             "driver": _driver_info(coord),
             "tracker": _tracker_info(controller, coord),
+            "power_profile": _power_profile_info(controller, coord),
+            "power_timing": _power_timing_info(controller, coord),
             "runtime": {
                 "battery_manual_mode_enabled": bool(
                     getattr(coord, "battery_manual_mode_enabled", False)
@@ -1242,6 +1273,12 @@ async def async_get_config_entry_diagnostics(
             "manual_batteries": manual_batteries,
             "automatic_batteries": automatic_batteries,
         },
+        "learned_charge_power": (
+            controller._charge_power_learner.summary(controller.coordinators)
+            if controller is not None
+            and getattr(controller, "_charge_power_learner", None) is not None
+            else None
+        ),
         "dynamic_pricing": _dynamic_pricing_info(controller),
         "predictive_charging": async_redact_data(
             _predictive_charging_info(controller, coordinators), TO_REDACT

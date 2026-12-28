@@ -10,6 +10,8 @@ import math
 import time as _stdlib_time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
+from datetime import datetime as _datetime
 from typing import Any, Optional
 
 from homeassistant.config_entries import ConfigEntry
@@ -230,6 +232,9 @@ from .const import (
     FEEDFORWARD_COOLDOWN_S,
     FEEDFORWARD_PULSE_GUARD_S,
     PD_ZERO_CROSS_MIN_HOLD_S,
+    ENGAGE_CAP_GRACE_S,
+    ENGAGE_STARTED_W,
+    START_READING_MAX_S,
     SLOW_SENSOR_WARNING_INTERVAL_S,
     MAX_SENSOR_STALE_S,
     MAIN_SENSOR_DEAD_S,
@@ -268,6 +273,10 @@ from .infra.mac_tracking import publishable_macs
 from .infra.device_lookup import get_entry_device
 from .tracking.hourly_balance import HourlyBalanceManager
 from .tracking.non_responsive_tracker import NonResponsiveTracker
+from .tracking.charge_power_learner import ChargePowerLearner, ChargeSample, planning_power_w
+from .tracking.power_profile import PowerProfile
+from .tracking.power_timing import PowerTiming
+from .const import NORMAL_BALANCE_TAPER_CELL_VOLTAGE
 from .tracking.savings_tracker import SavingsTracker
 from .tracking.daily_timeline import (
     ACTION_DISCHARGE,
@@ -959,6 +968,7 @@ class ChargeDischargeController:
         self.planning_charge_capacity = self._effective_system_capacity(
             coordinators, is_charging=True, planning=True
         )
+        self.configured_charge_capacity = self.planning_charge_capacity
 
         # Load sharing state: track which batteries were active last cycle.
         # Active-battery lists stay here (sensor.py/switch.py and the control loop
@@ -971,11 +981,12 @@ class ChargeDischargeController:
         # Alias to the tracker's internal dict for backward-compat with sensor.py diagnostics
         self._non_responsive_batteries = self._non_responsive.batteries
         # Direction engage grace: sign of the last commanded net power per battery
-        # (+1 charge / -1 discharge / 0 idle) and the time a move started.
+        # (+1 charge / -1 discharge / 0 idle / None stopped by Manual Mode, so
+        # whatever comes next is a fresh start) and the time a move started.
         # Non-delivery is suppressed for the controller default (or the driver's
         # declared engage grace) after either direction flip so a slow inverter is
         # not excluded while it is engaging. See _set_battery_power.
-        self._last_commanded_net_sign: dict[MarstekVenusDataUpdateCoordinator, int] = {}
+        self._last_commanded_net_sign: dict[MarstekVenusDataUpdateCoordinator, int | None] = {}
         self._charge_engage_started: dict[MarstekVenusDataUpdateCoordinator, datetime] = {}
         self._discharge_engage_started: dict[MarstekVenusDataUpdateCoordinator, datetime] = {}
         # Top-of-charge taper grace: the time a battery was first seen charging
@@ -1367,6 +1378,9 @@ class ChargeDischargeController:
         self._delay_setpoint_reached = False      # True once SOC first reached the setpoint
         self._charge_delay_mgr = ChargeDelayManager(hass, config_entry, self)
         self._balance_monitor = None  # Set from async_setup_entry after monitor is created
+        # Learned sustained charge power per battery (#1021); set from
+        # async_setup_entry once its store is loaded.
+        self._charge_power_learner: ChargePowerLearner | None = None
 
         # Hourly Net Balance
         self.hourly_balance_enabled = config_entry.data.get(CONF_ENABLE_HOURLY_BALANCE, False)
@@ -1425,6 +1439,11 @@ class ChargeDischargeController:
         # ConsumptionTracker owns its own Stores (consumption history, accumulators,
         # solar T_start). Set from async_setup_entry after the controller exists.
         self._consumption_tracker = None
+        self._power_profile = None
+        self._power_timing = None
+        self._recent_demand_w = []
+        self._engage_delivered = {}
+        self._covered_starts = []
         self._savings_tracker = None
         self._accumulation_frozen = False
         self._daily_operation_timeline = None
@@ -2763,7 +2782,7 @@ class ChargeDischargeController:
         return max(0, limit)
 
     def _effective_system_capacity(
-        self, batteries: list, is_charging: bool, *, planning: bool = False
+        self, batteries: list, is_charging: bool, *, planning: bool = False, learned: bool = True
     ) -> int:
         """Return available capacity after applying the optional global cap.
 
@@ -2777,7 +2796,11 @@ class ChargeDischargeController:
             if not getattr(coordinator, CONF_BATTERY_MANUAL_MODE_ENABLED, False)
         ]
         total_capacity = sum(
-            getattr(c, "effective_max_charge_power", c.max_charge_power)
+            (
+                ChargeDischargeController.planning_charge_power_w(self, c)
+                if learned
+                else int(round(planning_power_w(None, c)))
+            )
             if planning
             else self._battery_power_limit(c, is_charging)
             for c in batteries
@@ -2786,6 +2809,172 @@ class ChargeDischargeController:
         if system_limit > 0:
             return min(total_capacity, system_limit)
         return total_capacity
+
+    def planning_charge_power_w(self, coordinator) -> int:
+        """Charge power to book future slots of ``coordinator`` with (#1021).
+
+        The configured power (``effective_max_charge_power``), or the power the
+        battery has held over its recent grid charges when lower: a battery
+        derated during its own run (Temperature Charge Limit, a cold BMS) holds
+        less than configured for the whole night. Not this cycle's limit: that
+        describes now, not the slot booked for later (#984).
+        """
+        return int(round(
+            planning_power_w(getattr(self, "_charge_power_learner", None), coordinator)
+        ))
+
+    def _grid_order_active(self, coordinator) -> bool:
+        """Learn phase charges only from acknowledged automatic grid orders."""
+        runtime = getattr(self, "_phase_runtime", None)
+        if runtime is not None and coordinator.name in runtime.active_batteries:
+            phase = next(c.phase for c in runtime.channels if c.battery_key == coordinator.name)
+            attempt = runtime._grid_charge_attempts.get(phase)
+            if (runtime._last_grid_charge_owner.get(phase) not in {"predictive", "tempo", "weekly"}
+                    or not attempt or not attempt.accepted or attempt.requested_w <= 0
+                    or attempt.requested_w != getattr(coordinator, "commanded_charge_power", 0)):
+                return False
+            return True
+        return bool(getattr(self, "_current_price_slot_active", False))
+
+    def _observe_charge_power(self) -> None:
+        """Feed the charge power learner one sample per battery (#1021).
+
+        A sample counts only while a grid-charge slot runs and the battery is
+        asked for its full power; the learner leaves out ramps and the top band.
+        Runs ahead of every control path, so it never raises into the cycle.
+        """
+        learner = getattr(self, "_charge_power_learner", None)
+        if learner is None:
+            return
+        now = dt_util.utcnow()
+        refresh = False
+        for coordinator in self.coordinators:
+            try:
+                slot_active = self._grid_order_active(coordinator)
+                sample = None
+                data = coordinator.data
+                if (
+                    slot_active
+                    and data
+                    and ChargeDischargeController._charge_power_sampled(self, coordinator)
+                ):
+                    sample = self._charge_power_sample(coordinator, data, now)
+                ceiling = getattr(
+                    coordinator, "effective_max_charge_power", coordinator.max_charge_power
+                )
+                if learner.observe(
+                    coordinator.device_key,
+                    now,
+                    slot_active=slot_active,
+                    sample=sample,
+                    ceiling_w=float(ceiling),
+                ) is not None:
+                    refresh = True
+            except Exception:  # noqa: BLE001 - must not gate control
+                _LOGGER.debug(
+                    "[%s] Charge power learning skipped this cycle",
+                    getattr(coordinator, "name", "?"),
+                    exc_info=True,
+                )
+        if refresh:
+            try:
+                self._refresh_effective_system_capacities()
+                if getattr(self, "predictive_charging_enabled", False):
+                    self.invalidate_predictive_plan("learned charge power changed")
+            except Exception:
+                _LOGGER.warning("Could not refresh the learned charging plan", exc_info=True)
+
+    def _charge_power_sampled(self, coordinator) -> bool:
+        """Whether ``coordinator`` follows the automatic charge command now.
+
+        ``commanded_charge_power`` is the last command the controller wrote;
+        it goes stale while something else drives the battery or the write is
+        skipped (manual mode or a manual time slot, RS485 control off, the
+        backup function, a battery excluded as non-responsive), and kept data
+        of an unreachable battery is stale too.
+        """
+        non_responsive = getattr(self, "_non_responsive", None)
+        manual_slot_owned = getattr(self, "_manual_slot_owned", ())
+        return not (
+            getattr(self, "manual_mode_enabled", False)
+            or getattr(self, "ev_charging_pause_enabled", False)
+            or not getattr(coordinator, "is_available", True)
+            or not getattr(coordinator, "last_update_success", True)
+            or getattr(coordinator, "rs485_user_disabled", False)
+            or self._is_battery_manual_owned(coordinator)
+            or coordinator in manual_slot_owned
+            or ChargeDischargeController._backup_function_seen(self, coordinator)
+            or (non_responsive is not None and non_responsive.is_excluded(coordinator))
+        )
+
+    def _backup_function_seen(self, coordinator) -> bool:
+        """``_is_backup_function_active`` without its side effects (read only)."""
+        driver = getattr(coordinator, "driver", None)
+        on_backup = getattr(driver, "on_backup_power", None)
+        if callable(on_backup) and coordinator.data is not None and on_backup(coordinator.data):
+            return True
+        data = coordinator.data or {}
+        if _backup_switch_enabled(data.get("backup_function")):
+            offgrid = data.get("ac_offgrid_power")
+            if offgrid is None or offgrid > getattr(coordinator, "backup_offgrid_threshold", 50):
+                return True
+        cooldown_until = getattr(self, "_backup_cooldown_until", {}).get(coordinator)
+        return bool(cooldown_until and dt_util.utcnow() < cooldown_until)
+
+    def _charge_power_sample(self, coordinator, data: dict, now) -> ChargeSample:
+        """This cycle's charge command, limit and delivery of ``coordinator``."""
+        commanded = float(getattr(coordinator, "commanded_charge_power", 0) or 0)
+        # Prefer the AC port. A missing AC value must not turn local PV into
+        # grid delivery or a stale poll into evidence of thermal derating.
+        key = next((k for k in (DELIVERED_AC_POWER_KEY, "ac_power") if k in data), "battery_power")
+        times = getattr(coordinator, "_key_update_times", None)
+        try:
+            delivered = float(data[key]) * (-1 if key == "ac_power" else 1)
+            if not math.isfinite(delivered) or delivered <= 0:
+                delivered = None
+            if times is not None and not (
+                0 <= (now - times[key]).total_seconds() <= 15
+                and 0 <= (now - times["battery_soc"]).total_seconds() <= 65
+            ):
+                delivered = None
+        except (KeyError, TypeError, ValueError):
+            delivered = None
+        # A slow inverter is still ramping within its engage grace.
+        engage_started = self._charge_engage_started.get(coordinator)
+        grace_s = getattr(coordinator.capabilities, "engage_grace_s", None)
+        if grace_s is None:
+            grace_s = DISCHARGE_ENGAGE_GRACE_S
+        if engage_started is not None and (now - engage_started).total_seconds() < grace_s:
+            delivered = None
+        try:
+            soc = float(data.get("battery_soc"))
+            if not 0 <= soc <= 100:
+                soc = None
+        except (TypeError, ValueError):
+            soc = None
+        vmax = control_vmax(coordinator)
+        return ChargeSample(
+            commanded_w=commanded,
+            # Without the time slot's power override: a command capped by it
+            # is not the battery's full power.
+            limit_w=float(self._battery_charge_limit_before_slot(coordinator)),
+            delivered_w=delivered,
+            soc=soc,
+            # The ceiling the battery charges to: 100 % during a Weekly or
+            # Force Full Charge, so the top band is the last points below 100,
+            # not the five below max_soc it has already passed.
+            ceiling_soc=ChargeDischargeController._charge_ceiling_soc(self, coordinator),
+            # Every new command waits out the driver's engage grace too.
+            settle_s=float(grace_s),
+            # The software taper stays latched down to its exit voltage.
+            in_taper_zone=bool(
+                getattr(self, "_normal_balance_voltage_tapered", {}).get(coordinator)
+            )
+            or (
+                vmax is not None
+                and vmax >= NORMAL_BALANCE_TAPER_CELL_VOLTAGE
+            ),
+        )
 
     @staticmethod
     def _is_battery_manual_owned(coordinator) -> bool:
@@ -3023,6 +3212,12 @@ class ChargeDischargeController:
             is_charging=True,
             planning=True,
         )
+        self.configured_charge_capacity = self._effective_system_capacity(
+            self.coordinators,
+            is_charging=True,
+            planning=True,
+            learned=False,
+        )
 
     def _clamp_to_system_capacity(self, power: float, batteries: list, is_charging: bool) -> float:
         """Clamp a positive direction-specific power request to available capacity."""
@@ -3192,17 +3387,28 @@ class ChargeDischargeController:
                 limit = min(limit, passthrough)
             return self._apply_slot_power_ceiling(coordinator, False, limit)
 
+        return self._apply_slot_power_ceiling(
+            coordinator,
+            True,
+            ChargeDischargeController._battery_charge_limit_before_slot(self, coordinator),
+        )
+
+    def _battery_charge_limit_before_slot(self, coordinator) -> int:
+        """This cycle's charge limit without the active time slot's power override.
+
+        The configured ceiling under the driver's dynamic limit, the software
+        top-of-charge taper and the temperature charge limit.
+        """
         limit = getattr(
             coordinator,
             "effective_max_charge_power",
             coordinator.max_charge_power,
         )
         if coordinator.data is None:
-            return self._apply_slot_power_ceiling(coordinator, True, limit)
+            return limit
         limit = _apply_driver_dynamic_limit(coordinator, limit, charging=True)
         limit = self._max_soc_mgr.apply_charge_taper(coordinator, limit)
-        limit = self._temp_limit_mgr.apply_temperature_limit(coordinator, limit)
-        return self._apply_slot_power_ceiling(coordinator, True, limit)
+        return self._temp_limit_mgr.apply_temperature_limit(coordinator, limit)
 
     def _apply_no_pd_overrides(self):
         """Read the grid sensor raw while no-PD direct-tracking mode is active.
@@ -6235,6 +6441,7 @@ class ChargeDischargeController:
                 )
             else:
                 avg_consumption_kwh = await self._consumption_tracker.get_dynamic_base_consumption()
+                avg_consumption_kwh += getattr(profile_forecast, "extra_kwh", 0.0)
         else:
             try:
                 avg_consumption_kwh = max(0.0, float(consumption_override_kwh))
@@ -7994,7 +8201,9 @@ class ChargeDischargeController:
                     coordinator, 0, coordinator.manual_set_discharge_power,
                     bypass_blockers=True, owner=owner,
                 )
-            # Idle: leave device alone (no 0 W reassert / no mode force).
+            else:
+                # A subsequent automatic order needs a fresh engage grace.
+                self._last_commanded_net_sign[coordinator] = None
 
     @staticmethod
     async def _reassert_register_manual_intent(coordinator) -> None:
@@ -8349,6 +8558,7 @@ class ChargeDischargeController:
         # the battery is already in the commanded state.
         coordinator.commanded_charge_power = net_power if net_power > 0 else 0
         coordinator.commanded_discharge_power = -net_power if net_power < 0 else 0
+        ChargeDischargeController._time_power_order(self, coordinator, net_power, owner)
 
         # Bus-load reduction: skip the atomic write+readback when the battery is
         # already in the commanded state. coordinator.driver.net_power_from_data()
@@ -8971,6 +9181,53 @@ class ChargeDischargeController:
                     self._active_discharge_batteries.remove(coordinator)
                 stopped = True
         return stopped
+
+    def _time_power_order(self, coordinator, net_power, owner) -> None:
+        """Tell the response-time measurement about an order; it may never affect it."""
+        timing = getattr(self, "_power_timing", None)
+        if timing is None:
+            return
+        try:
+            if (owner != "automatic" and not owner.startswith("phase:")) or self._is_power_untimed(coordinator):
+                timing.forget(coordinator)
+            else:
+                timing.order(
+                    coordinator, net_power, self._coordinator_delivered_power(coordinator)
+                )
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("[%s] Could not time an order", coordinator.name, exc_info=True)
+
+    def _sample_power_profile(self, coordinator) -> None:
+        """Keep optional diagnostics independent from coordinator updates."""
+        try:
+            self._power_profile.sample(coordinator)
+        except Exception:
+            _LOGGER.debug("[%s] Could not measure efficiency", coordinator.name, exc_info=True)
+
+    def _sample_power_timing(self, coordinator) -> None:
+        """Give the response-time measurement the latest reading of a battery."""
+        try:
+            if self._is_power_untimed(coordinator):
+                self._power_timing.forget(coordinator)
+            else:
+                self._power_timing.sample(
+                    coordinator, self._coordinator_delivered_power(coordinator)
+                )
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("[%s] Could not time a battery", coordinator.name, exc_info=True)
+
+    def _is_power_untimed(self, coordinator) -> bool:
+        """Whether the battery is not following automatic orders right now."""
+        # Read without is_excluded(), which ends an expired exclusion.
+        excluded = self._non_responsive.batteries.get(coordinator, {}).get("excluded_at")
+        return bool(
+            self.manual_mode_enabled
+            or excluded is not None
+            or coordinator.rs485_user_disabled
+            or self._is_battery_manual_owned(coordinator)
+            or getattr(self, "ev_charging_pause_enabled", False)
+            or ChargeDischargeController._backup_function_seen(self, coordinator)
+        )
 
     @staticmethod
     def _coordinator_delivered_power(coordinator):
@@ -10005,6 +10262,219 @@ class ChargeDischargeController:
 
         return held_power
 
+    def _cap_until_started(self, new_power, error):
+        """While the battery has not started, the PD order may not grow past the demand.
+
+        A Zendure 2400 AC+ sent from idle to charge reads 0 W for 10-18 s before
+        it starts. The incremental law integrates the export all that time and
+        winds the order up to the rating; the battery then starts at it against a
+        few hundred watts of surplus, the import kicks the order back to idle,
+        and the next start is slow again: a cycle every ~20 s. Capped at the
+        deadbeat value (measured - error, the feedforward's order) it can still
+        grow to the real demand, only not past it. Not before ENGAGE_CAP_GRACE_S:
+        a battery that starts normally has not shown power yet on lagging
+        telemetry, and capping it then only slowed it.
+
+        A battery that has started but still reads 0 W leaves the meter near
+        balance, and the deadbeat near 0 with it: capping there cut a right order.
+        So not on telemetry known to trail (Anker, #522), nor while the meter asks
+        to take back part of the order, which only a started battery explains.
+
+        shortcut: a started battery read 2 s late with its order still short of
+        the demand is cut for a moment; one sample cannot tell it from a wound-up
+        order, so use the meter's history if a slow-polled battery shows it.
+        The fleet's summed power decides here. With several batteries charging
+        one may deliver while another starts: see _cap_while_one_starts. On a
+        discharge the ceiling in the mixed-fleet guards already does that job.
+        """
+        sign = (self.previous_power > 0) - (self.previous_power < 0)
+        if len(self.coordinators) > 1 and new_power > 0:
+            # Kept before the second one joins: its first seconds need it.
+            now = dt_util.utcnow()
+            measured = getattr(self, "_measured_battery_power", lambda: None)()
+            self._recent_demand_w = [
+                (at, demand) for at, demand in getattr(self, "_recent_demand_w", ())
+                if (now - at).total_seconds() <= (
+                    START_READING_MAX_S
+                    if ChargeDischargeController._charge_readings_trail(self)
+                    else ENGAGE_CAP_GRACE_S
+                )
+            ] + ([] if measured is None else [(now, measured - error)])
+        if sign != getattr(self, "_order_sign", 0):
+            self._order_sign = sign
+            self._order_sign_since = dt_util.utcnow()
+        if sign == 0 or (new_power > 0) - (new_power < 0) != sign:
+            return new_power
+        charging = [
+            c for c in self.coordinators
+            if (getattr(c, "commanded_charge_power", 0) or 0) > 0
+            and not ChargeDischargeController._is_battery_manual_owned(c)
+            and c not in getattr(self, "_manual_slot_owned", ())
+        ] if sign > 0 and len(self.coordinators) > 1 else []
+        if len(charging) > 1:
+            return ChargeDischargeController._cap_while_one_starts(
+                self, new_power, error, charging
+            )
+        if (
+            not self._delivered_power_reliable()
+            or 0 < self.previous_power * error < self.previous_power ** 2
+        ):
+            return new_power
+        age_s = (dt_util.utcnow() - self._order_sign_since).total_seconds()
+        if not ENGAGE_CAP_GRACE_S <= age_s < DISCHARGE_ENGAGE_GRACE_S:
+            return new_power
+        measured = self._measured_battery_power()
+        if measured is None or sign * measured >= min(
+            ENGAGE_STARTED_W, 0.5 * abs(self.previous_power)
+        ):
+            return new_power
+        deadbeat = measured - error
+        capped = min(new_power, max(deadbeat, 0.0)) if sign > 0 else max(new_power, min(deadbeat, 0.0))
+        if capped != new_power:
+            _LOGGER.debug(
+                "PD: battery not started (%.0fW measured %.1fs after the order), "
+                "capping %.0fW at the demand %.0fW",
+                measured, age_s, new_power, capped,
+            )
+        return capped
+
+    def _cap_while_one_starts(self, new_power, error, charging):
+        """_cap_until_started for several charging batteries, judged one by one.
+
+        A Zendure starting next to a Venus that covers the whole surplus leaves
+        the meter near balance with its order still pending, so neither the
+        summed power nor the meter tells it has not started. While any battery
+        is starting, the total order may not pass the largest demand of the last
+        ENGAGE_CAP_GRACE_S; one sample would cut a right order whenever the
+        meter moves before the readings do.
+        """
+        if not self._delivered_power_reliable() or not self._recent_demand_w:
+            return new_power
+        now = dt_util.utcnow()
+        until = getattr(self, "_start_seen_until", None)
+        if until is not None and now < until:
+            return self.previous_power  # the hand-over is still settling
+        starting = [
+            c for c in charging if ChargeDischargeController._is_battery_starting(self, c)
+        ]
+        covered = [c for c in getattr(self, "_covered_starts", ()) if c in charging]
+        if covered and (
+            error >= 0.5 * sum(c.commanded_charge_power for c in covered)
+            or any(c not in starting for c in covered)
+        ):
+            # It has started: its reading says so, or the meter jumped by the share
+            # that was pending and the reading is on the way. The others give that
+            # share back (see _cover_starting_share), so the total is already right.
+            self._start_seen_until = now + timedelta(seconds=max(
+                ENGAGE_CAP_GRACE_S,
+                *(c.capabilities.readback_latency_s or 0.0 for c in covered),
+            ))
+            return self.previous_power
+        if not starting:
+            return new_power
+        capped = min(new_power, max(0.0, *(demand for _at, demand in self._recent_demand_w)))
+        if capped != new_power:
+            _LOGGER.debug(
+                "PD: %s not started, capping %.0fW at the demand %.0fW",
+                ", ".join(c.name for c in starting), new_power, capped,
+            )
+        return capped
+
+    def _charge_readings_trail(self) -> bool:
+        """Whether a charging battery that has started reads far from its order.
+
+        A Venus v3 is read every 2-4 s: for that long after an order the meter has
+        moved and its reading has not, so measured - error is not the demand.
+        """
+        for coordinator in self.coordinators:
+            order = getattr(coordinator, "commanded_charge_power", 0) or 0
+            if (
+                ChargeDischargeController._is_battery_manual_owned(coordinator)
+                or coordinator in getattr(self, "_manual_slot_owned", ())
+                or order <= 0
+                or ChargeDischargeController._is_battery_starting(self, coordinator)
+            ):
+                continue
+            delivered = self._coordinator_delivered_power(coordinator)
+            if delivered is not None and abs(delivered - order) > max(100.0, 0.2 * order):
+                return True
+        return False
+
+    def _start_readings_trail(self) -> bool:
+        """Whether a deadbeat order would use a reading a start has left behind.
+
+        From the moment one of several charging batteries is seen to start until
+        the others read what they were told to give back.
+        """
+        until = getattr(self, "_start_seen_until", None)
+        if until is None:
+            return False
+        now = dt_util.utcnow()
+        return now < until or (
+            (now - until).total_seconds() < START_READING_MAX_S
+            and ChargeDischargeController._charge_readings_trail(self)
+        )
+
+    def _cover_starting_share(self, allocation, headroom_w) -> dict:
+        """Let the charging batteries cover the share of one still starting.
+
+        The split hands a starting battery its share at once, and the others drop
+        by it: ~1 kW went to the grid for the 12-17 s a Zendure takes. They keep
+        carrying it, inside their limits and ``headroom_w``, until it starts. The
+        PD's total stays the demand, so nothing winds up meanwhile.
+        """
+        until = getattr(self, "_start_seen_until", None)
+        if (
+            not self._delivered_power_reliable()
+            or until is not None and dt_util.utcnow() < until
+        ):
+            return allocation
+        active = [c for c, power in allocation.items() if power > 0]
+        starting = [
+            c for c in active if ChargeDischargeController._is_battery_starting(self, c)
+        ]
+        spare = {
+            c: max(0.0, self._battery_power_limit(c, True) - allocation[c])
+            for c in active if c not in starting
+        }
+        total_spare = sum(spare.values())
+        cover = min(sum(allocation[c] for c in starting), total_spare, headroom_w)
+        if cover <= 0:
+            return allocation
+        self._covered_starts = starting
+        return allocation | {
+            c: allocation[c] + int(cover * room / total_spare / 5) * 5
+            for c, room in spare.items()
+        }
+
+    def _is_battery_starting(self, coordinator) -> bool:
+        """Whether a battery ordered to charge has yet to deliver since it began.
+
+        A slow actuator counts from its first order. Any other battery gets the
+        grace first: it normally delivers within it.
+        """
+        delivered = self._coordinator_delivered_power(coordinator)
+        if delivered is None:
+            return False
+        capabilities = coordinator.capabilities
+        slow = capabilities.actuator_latency_s > HOT_PATH_READBACK_MAX_LATENCY_S
+        since = getattr(self, "_charge_engage_started", {}).get(coordinator)
+        order = coordinator.commanded_charge_power
+        if order <= 0 or since is None:
+            return slow and delivered < ENGAGE_STARTED_W
+        silent = delivered < min(ENGAGE_STARTED_W, 0.5 * order)
+        age_s = (dt_util.utcnow() - since).total_seconds()
+        if age_s < max(ENGAGE_CAP_GRACE_S, capabilities.readback_latency_s or 0.0):
+            return slow and silent
+        if not silent:
+            # A short dip to 0 W later on is not another start.
+            self._engage_delivered[coordinator] = since
+            return False
+        engage_grace_s = capabilities.engage_grace_s
+        if engage_grace_s is None:
+            engage_grace_s = DISCHARGE_ENGAGE_GRACE_S
+        return age_s < engage_grace_s and self._engage_delivered.get(coordinator) != since
+
     def _apply_zero_cross_hold(self, new_power, error, stale_recalc=False):
         """ZERO-CROSS HOLD (direction-flip dwell).
 
@@ -10652,6 +11122,9 @@ class ChargeDischargeController:
             ("consumption tracker", "_consumption_tracker", "async_save_all"),
             ("cost and savings tracker", "_savings_tracker", "async_save"),
             ("phase demand profile", "_phase_demand_profile", "async_save"),
+            ("charge power learning", "_charge_power_learner", "async_save"),
+            ("efficiency profile", "_power_profile", "async_save"),
+            ("response times", "_power_timing", "async_save"),
             ("hourly balance", "_hourly_balance_mgr", "async_unload"),
             ("daily operation timeline", "_daily_operation_timeline", "async_shutdown"),
         )
@@ -10782,6 +11255,12 @@ class ChargeDischargeController:
         if self._balance_monitor is not None:
             for coordinator in self.coordinators:
                 await self._balance_monitor.async_process(coordinator)
+
+        # === LEARNED CHARGE POWER (#1021) ===
+        # Ahead of the early returns too: a grid-charge slot runs through them.
+        observe_charge_power = getattr(self, "_observe_charge_power", None)
+        if callable(observe_charge_power):
+            observe_charge_power()
 
         # === PRICE FEED HEALTH ===
         # Slow-timer poll that raises/clears the price-data repair. Like the
@@ -11330,6 +11809,7 @@ class ChargeDischargeController:
             # would turn it into a wrong-sized kick, so the PD covers the step.
             and self._delivered_power_reliable()
             and self._check_feedforward_step(error)
+            and not ChargeDischargeController._start_readings_trail(self)
         ):
             # Confirmed load step: one deadbeat cycle (measured - error), then the
             # PD resumes fine adjustment. Skips the rate limiter on purpose (a
@@ -11359,6 +11839,19 @@ class ChargeDischargeController:
             new_power = self._compute_pd_new_power(
                 error, sensor_elapsed_s, stale_safety_recalc
             )
+            # The meter says which way the order may move, and the derivative
+            # does not push it the other way: with one direction blocked the
+            # base sits at 0, and a load switching off ordered a grid charge
+            # mid-import, a surplus dropping a discharge into the export (#633).
+            # Not for the deadbeat orders above: they follow the measured power,
+            # and held back here a feedforward spent its one shot.
+            if error > 0:
+                new_power = min(new_power, max(self.previous_power, 0.0))
+            elif error < 0:
+                new_power = max(new_power, min(self.previous_power, 0.0))
+            # PhaseRuntime limits each starting battery on its own phase.
+            if not getattr(getattr(self, "_phase_runtime", None), "active_batteries", None):
+                new_power = ChargeDischargeController._cap_until_started(self, new_power, error)
         # MIXED-FLEET GUARDS: floor the command at the demand another regulator
         # may already be hiding, refuse a discharge into a surplus, and cap a
         # discharge at what the house actually left uncovered. All three measure
@@ -11589,8 +12082,24 @@ class ChargeDischargeController:
             assigned_power + 2.5 * len(selected_batteries) + 1
             < abs(requested_distributed_power)
         )
+        self._covered_starts = []
         if self._phase_power_limiter.enabled:
             new_power = assigned_power if is_charging else -assigned_power
+        elif (
+            is_charging and len(selected_batteries) > 1 and not self.no_pd_mode_enabled
+            and not getattr(getattr(self, "_phase_runtime", None), "active_batteries", None)
+        ):
+            headroom = max_total_charge - assigned_power
+            if float(getattr(self, "max_contracted_power", 0) or 0) > 0:
+                # Both deliver for a moment when it starts: not past the breaker.
+                headroom = min(
+                    headroom,
+                    self.max_contracted_power - sensor_filtered - assigned_power
+                    + (self._measured_battery_power() or 0.0),
+                )
+            power_allocation = ChargeDischargeController._cover_starting_share(
+                self, power_allocation, headroom
+            )
 
         self._log_power_command_plan(
             phase=(
@@ -11712,9 +12221,14 @@ class ChargeDischargeController:
                 _LOGGER.debug("ChargeDischargeController: PD state updated - previous_error=%.1fW, error_sign=%d, output_sign=%d",
                              self.previous_error, self.last_error_sign, self.last_output_sign)
         else:
-            # Controller is paused by restrictions - DO NOT update error tracking
+            # Controller is paused by restrictions - DO NOT update oscillation tracking
             # This prevents false oscillation detection from natural load fluctuations
             self._set_pd_blocked(True)
+            # The order is 0 here, so the derivative restarts with it: a frozen
+            # previous_error kept feeding D the same old step, and the first
+            # real export released it as a charge several times its size (#633).
+            self.previous_error = error
+            self.derivative_filtered = 0.0
             if DEBUG_CONTROL_LOOP_DETAIL:
                 _LOGGER.debug("ChargeDischargeController: PD state FROZEN (restricted) - error tracking paused to prevent false oscillation warnings")
         
@@ -12510,6 +13024,11 @@ async def _async_migrate_legacy_active_balance(
         hass.config_entries.async_update_entry(entry, data=new_data)
 
 
+SERVICE_SET_EXTRA_CONSUMPTION = "set_extra_consumption"
+ATTR_DATE = "date"
+ATTR_ENERGY_KWH = "energy_kwh"
+ATTR_START_TIME = "start_time"
+ATTR_END_TIME = "end_time"
 SERVICE_EXCLUDE_CONSUMPTION_DAYS = "exclude_consumption_days"
 ATTR_START_DATE = "start_date"
 ATTR_END_DATE = "end_date"
@@ -12518,6 +13037,23 @@ EXCLUDE_CONSUMPTION_DAYS_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_START_DATE): cv.date,
         vol.Optional(ATTR_END_DATE): cv.date,
+    }
+)
+
+def _finite_extra_kwh(value: float) -> float:
+    if not math.isfinite(value):
+        raise vol.Invalid("Energy must be finite")
+    return value
+
+
+SET_EXTRA_CONSUMPTION_SCHEMA = vol.Schema(
+    {
+        vol.Required(ATTR_DATE): cv.date,
+        vol.Required(ATTR_ENERGY_KWH): vol.All(
+            vol.Coerce(float), vol.Range(min=0, max=100), _finite_extra_kwh
+        ),
+        vol.Optional(ATTR_START_TIME): cv.time,
+        vol.Optional(ATTR_END_TIME): cv.time,
     }
 )
 
@@ -12560,6 +13096,43 @@ def _async_register_services(hass: HomeAssistant) -> None:
         SERVICE_EXCLUDE_CONSUMPTION_DAYS,
         _async_exclude_consumption_days,
         schema=EXCLUDE_CONSUMPTION_DAYS_SCHEMA,
+    )
+
+    async def _async_set_extra_consumption(call: ServiceCall) -> None:
+        """Expect extra household energy on one day; learning keeps the real load."""
+        now = dt_util.now()
+        day = call.data[ATTR_DATE]
+        midnight = _datetime.min.time()
+        start = _datetime.combine(
+            day, call.data.get(ATTR_START_TIME, midnight), tzinfo=now.tzinfo
+        )
+        end = _datetime.combine(
+            day, call.data.get(ATTR_END_TIME, midnight), tzinfo=now.tzinfo
+        )
+        if end <= start:
+            end += timedelta(days=1)  # until midnight, or a dinner that runs past it
+        if call.data[ATTR_ENERGY_KWH] and (end <= now or end.timestamp() <= start.timestamp()):
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="extra_consumption_past",
+            )
+        if ATTR_START_TIME not in call.data and call.data[ATTR_ENERGY_KWH]:
+            start = max(start, now)  # today: all of it is still to come
+        for data in list(hass.data.get(DOMAIN, {}).values()):
+            controller = data.get("controller") if isinstance(data, dict) else None
+            tracker = getattr(controller, "_consumption_tracker", None)
+            if tracker is None:
+                continue
+            await tracker.async_set_extra_consumption(
+                start, end, call.data[ATTR_ENERGY_KWH]
+            )
+            controller.invalidate_predictive_plan("extra consumption changed")
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SET_EXTRA_CONSUMPTION,
+        _async_set_extra_consumption,
+        schema=SET_EXTRA_CONSUMPTION_SCHEMA,
     )
 
 
@@ -12988,8 +13561,34 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, opened: li
     await consumption_tracker.load_accumulators()
     await consumption_tracker.load_daily_energy()
 
-    # Keep the entities available even before a price source is selected. The
-    # diagnostic exposes missing tariffs instead of inventing a zero price.
+    # Load learned ceilings before calculating the first price schedule.
+    learner = ChargePowerLearner(hass, entry.entry_id)
+    try:
+        await learner.async_setup()
+    except Exception:
+        _LOGGER.warning("Charge history unavailable, using configured limits", exc_info=True)
+    else:
+        controller._charge_power_learner = learner
+        controller._refresh_effective_system_capacities()
+
+    for attribute, tracker_type in (("_power_profile", PowerProfile), ("_power_timing", PowerTiming)):
+        tracker = tracker_type(hass, entry.entry_id)
+        try:
+            await tracker.async_load()
+        except Exception:
+            _LOGGER.warning("Could not load %s", attribute, exc_info=True)
+            continue
+        setattr(controller, attribute, tracker)
+        for coordinator in coordinators:
+            if attribute == "_power_profile":
+                if not coordinator.capabilities.dc_power_measured:
+                    continue
+                sample = controller._sample_power_profile
+            else:
+                sample = controller._sample_power_timing
+            entry.async_on_unload(coordinator.async_add_listener(partial(sample, coordinator)))
+
+    # Keep the accounting entities available before a price source is selected.
     controller._savings_tracker = SavingsTracker(hass, controller)
     try:
         await controller._savings_tracker.async_load()
@@ -13388,6 +13987,25 @@ async def _async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, opened: li
     return True
 
 
+# Longest an unanswering battery may hold an unload: one connection attempt plus
+# the stop, with room for one retry inside the driver.
+_UNREACHABLE_STOP_TIMEOUT_S = 10.0
+
+
+async def _async_stop_unreachable(coordinator) -> bool:
+    """Try once to idle a battery whose last poll failed; False if it did not confirm."""
+    async def _stop() -> bool:
+        driver = coordinator.driver
+        if not driver.connected and not await driver.connect():
+            return False
+        return await coordinator.standby()
+
+    try:
+        return bool(await asyncio.wait_for(_stop(), _UNREACHABLE_STOP_TIMEOUT_S))
+    except Exception:
+        return False
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
 
@@ -13452,13 +14070,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.info("Shutting down integration - stopping all battery operations")
         for coordinator in coordinators:
             try:
-                # Skip shutdown writes if device was unreachable to avoid blocking
-                # on TCP connection timeout (~10s per register write attempt)
-                if not coordinator._is_connected:
-                    _LOGGER.info(
-                        "Skipping shutdown writes for %s - device was not connected",
-                        coordinator.name,
-                    )
+                unreachable = not coordinator._is_connected
+                if unreachable and not getattr(coordinator, "data", None):
                     continue
 
                 # Skip batteries that are actively providing offgrid backup power
@@ -13475,6 +14088,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 # paces its own writes — the client's inter-message pacing is
                 # suppressed during shutdown.
                 _LOGGER.info("Setting %s to standby mode", coordinator.name)
+                if unreachable:
+                    if not await _async_stop_unreachable(coordinator):
+                        _LOGGER.warning("%s did not confirm the final stop. Check the last order in the battery app", coordinator.name)
+                    # No more potentially blocking writes to an unreachable unit.
+                    continue
                 await coordinator.standby()
 
                 # Disable RS485 Control Mode (return control to battery's internal logic)
@@ -13519,6 +14137,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if controller and getattr(controller, "_phase_demand_profile", None) is not None:
             await _persist("phase demand profile", controller._phase_demand_profile.async_save)
 
+        for name in ("_power_timing", "_power_profile", "_charge_power_learner"):
+            tracker = getattr(controller, name, None)
+            if tracker is not None:
+                await _persist(name, tracker.async_save)
+
         savings = getattr(controller, "_savings_tracker", None)
         if savings is not None:
             await _persist("cost and savings tracker", savings.async_save)
@@ -13537,6 +14160,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     ]
     if unload_ok and not remaining:
         _async_unregister_frontend_panel(hass)
+        hass.services.async_remove(DOMAIN, SERVICE_SET_EXTRA_CONSUMPTION)
         hass.services.async_remove(DOMAIN, SERVICE_EXCLUDE_CONSUMPTION_DAYS)
 
     return unload_ok

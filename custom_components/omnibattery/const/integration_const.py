@@ -439,6 +439,18 @@ FEEDFORWARD_PULSE_GUARD_S = 30.0      # s: opposite-sign step this soon after a 
 # _apply_zero_cross_hold. Legitimate sustained surplus flips after the window.
 PD_ZERO_CROSS_MIN_HOLD_S = 5.0
 
+# A battery slow to start (Zendure 2400 AC+ from idle: 10-18 s at 0 W) lets the
+# incremental PD wind its order up past the demand, and then starts at it. From
+# ENGAGE_CAP_GRACE_S after the order entered a direction, a battery still reading
+# below ENGAGE_STARTED_W (or half the order) is capped at the deadbeat demand.
+# Earlier, a battery that starts normally has not shown power yet on lagging
+# telemetry, and capping it there only slowed it. See _cap_until_started.
+ENGAGE_CAP_GRACE_S = 3.0
+ENGAGE_STARTED_W = 50.0
+# Longest wait, around a start, for the reading of the batteries beside it to
+# match their order (a Venus v3 is read every 2-4 s).
+START_READING_MAX_S = 10.0
+
 # A grid-power sensor at or above this interval is slow enough to warrant setup
 # guidance and a Repairs warning. Slow sensors remain supported: their latest
 # reading is authoritative until MAX_SENSOR_STALE_S has elapsed.
@@ -652,6 +664,47 @@ WEEKLY_CHARGE_TAIL_PCT = 5.0
 WEEKLY_CHARGE_TAIL_POWER_RATIO = 0.5
 WEEKLY_CHARGE_MARGIN_RATIO = 0.25
 WEEKLY_CHARGE_MARGIN_MIN_H = 0.5
+
+# Learned sustained charge power (#1021). Grid-charge slots are sized with the
+# power each battery actually holds while it is asked for its full power, not
+# with its configured power alone: a battery derated by the Temperature Charge
+# Limit, or by its own BMS in the cold (#978), held 75 % of it for a whole night
+# and the plan ended 2.9 kWh short. A run is one grid charge (slots less than
+# CHARGE_POWER_LEARN_RUN_GAP_S apart); it counts with at least
+# CHARGE_POWER_LEARN_MIN_RUN_S of qualifying time. The planner uses the median
+# of the last CHARGE_POWER_LEARN_RUNS_KEPT runs, weighted by their qualifying
+# time, once CHARGE_POWER_LEARN_MIN_RUNS of them are younger than
+# CHARGE_POWER_LEARN_MAX_AGE_DAYS, between CHARGE_POWER_LEARN_FLOOR_RATIO of the
+# configured power and the configured power.
+CHARGE_POWER_LEARN_STORAGE_KEY = "charge_power_learning"
+CHARGE_POWER_LEARN_STORAGE_VERSION = 1
+CHARGE_POWER_LEARN_RUNS_KEPT = 7
+CHARGE_POWER_LEARN_MIN_RUNS = 3
+CHARGE_POWER_LEARN_MIN_RUN_S = 15 * 60
+CHARGE_POWER_LEARN_RUN_GAP_S = 60 * 60
+CHARGE_POWER_LEARN_FLOOR_RATIO = 0.20
+# Older runs say little about this season's derate; without enough younger
+# ones the configured power applies again.
+CHARGE_POWER_LEARN_MAX_AGE_DAYS = 30
+# A learned power this close to the ceiling is not used: a battery that holds
+# its full power but reports only its cells' power reads a few percent low, and
+# a small shortfall is not worth smaller slot targets.
+CHARGE_POWER_LEARN_MIN_SHORTFALL_RATIO = 0.10
+# A command counts as the battery's full power within this much of its limit.
+CHARGE_POWER_LEARN_FULL_TOLERANCE_W = 50.0
+CHARGE_POWER_LEARN_FULL_TOLERANCE_RATIO = 0.02
+# Seconds a command must stand before its delivery is sampled (ramp).
+CHARGE_POWER_LEARN_SETTLE_S = 30.0
+# A command step restarts the settle only beyond this share of the command,
+# measured from the command the settle started at. The temperature limit moves
+# a derated command by about 6 % per degree, and the command follows its limit
+# one cycle late: at the 50 W tolerance every flip of a 1-degree sensor
+# restarted the settle, and a 3-hour derated run kept 86 qualifying minutes.
+CHARGE_POWER_LEARN_RESETTLE_RATIO = 0.25
+# Two samples further apart than this do not join into qualifying time.
+CHARGE_POWER_LEARN_MAX_SAMPLE_GAP_S = 120.0
+# The last few percent below the charge ceiling taper on the BMS.
+CHARGE_POWER_LEARN_TOP_BAND_PCT = 5.0
 
 # Round-trip efficiency used by the arbitrage-margin gate (see
 # CONF_MIN_ARBITRAGE_MARGIN). Distinct from CHARGE_EFFICIENCY, which derates

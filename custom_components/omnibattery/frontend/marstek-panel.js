@@ -90,6 +90,7 @@ const I18N = {
     charging: "Charging", discharging: "Discharging", idle: "Idle",
     selfConsumptionSuffix: "% self-consumption", units: "units",
     charge: "Charge", discharge: "Discharge", availOf: "of {value} available",
+    timeToFull: "Full in {value}", timeToSoc: "{soc}% in {value}", hourShort: "h",
     charged: "Charged", discharged: "Discharged",
     gridImport: "Grid imported", gridExport: "Grid exported",
     now: "now", noData: "No data", imported: "Imported", exported: "Exported",
@@ -196,6 +197,7 @@ const I18N = {
     charging: "Cargando", discharging: "Descargando", idle: "Reposo",
     selfConsumptionSuffix: "% autoconsumo", units: "uds",
     charge: "Carga", discharge: "Descarga", availOf: "de {value} disponibles",
+    timeToFull: "Llena en {value}", timeToSoc: "Al {soc}% en {value}", hourShort: "h",
     charged: "Cargada", discharged: "Descargada",
     gridImport: "Red importada", gridExport: "Red exportada",
     now: "ahora", noData: "Sin datos", imported: "Importada", exported: "Exportada",
@@ -296,6 +298,7 @@ const I18N = {
     charging: "Carregant", discharging: "Descarregant", idle: "Repòs",
     selfConsumptionSuffix: "% autoconsum", units: "uts",
     charge: "Càrrega", discharge: "Descàrrega", availOf: "de {value} disponibles",
+    timeToFull: "Plena en {value}", timeToSoc: "Al {soc}% en {value}", hourShort: "h",
     charged: "Carregada", discharged: "Descarregada",
     gridImport: "Xarxa importada", gridExport: "Xarxa exportada",
     now: "ara", noData: "Sense dades", imported: "Importada", exported: "Exportada",
@@ -391,6 +394,7 @@ const I18N = {
     charging: "Laden", discharging: "Entladen", idle: "Bereit",
     selfConsumptionSuffix: "% Eigenverbrauch", units: "Einh.",
     charge: "Laden", discharge: "Entladen", availOf: "von {value} verfügbar",
+    timeToFull: "Voll in {value}", timeToSoc: "{soc}% in {value}", hourShort: "h",
     charged: "Geladen", discharged: "Entladen",
     gridImport: "Netzbezug", gridExport: "Netzeinspeisung",
     now: "jetzt", noData: "Keine Daten", imported: "Bezug", exported: "Einspeisung",
@@ -486,6 +490,7 @@ const I18N = {
     charging: "Charge", discharging: "Décharge", idle: "Repos",
     selfConsumptionSuffix: "% autoconsommation", units: "unités",
     charge: "Charge", discharge: "Décharge", availOf: "sur {value} disponibles",
+    timeToFull: "Pleine dans {value}", timeToSoc: "{soc}% dans {value}", hourShort: "h",
     charged: "Chargée", discharged: "Déchargée",
     gridImport: "Réseau importé", gridExport: "Réseau exporté",
     now: "maintenant", noData: "Aucune donnée", imported: "Importée", exported: "Exportée",
@@ -588,6 +593,7 @@ const I18N = {
     charging: "Laden", discharging: "Ontladen", idle: "Rust",
     selfConsumptionSuffix: "% zelfconsumptie", units: "stuks",
     charge: "Laden", discharge: "Ontladen", availOf: "van {value} beschikbaar",
+    timeToFull: "Vol over {value}", timeToSoc: "{soc}% over {value}", hourShort: "u",
     charged: "Geladen", discharged: "Ontladen",
     gridImport: "Net ingevoerd", gridExport: "Net teruggeleverd",
     now: "nu", noData: "Geen gegevens", imported: "Ingevoerd", exported: "Teruggeleverd",
@@ -6098,6 +6104,8 @@ class MarstekVenusPanel extends HTMLElement {
     // IntegrationStatusSensor already exposes the manager's exact, per-battery
     // thermal derate factor. Reuse it rather than reimplement the curve in JS.
     const integrationStatus = this._stateFor(byKey, K.integration);
+    const weekly = this._stateFor(byKey, K.weeklyFullCharge);
+    const weeklyRun = (weekly?.state === "charging" && weekly.attributes?.batteries) || {};
     const thermalByName = integrationStatus?.attributes?.temperature_charge_limit || {};
     const list = [];
     for (const [dev, ids] of byDevice) {
@@ -6143,6 +6151,11 @@ class MarstekVenusPanel extends HTMLElement {
         (devReg && (devReg.name_by_user || devReg.name)) ||
         this._sval(byTk[K.deviceName]) ||
         null;
+      // The sensor lists the batteries by registry name, the ones it skips too.
+      const inRun = devReg && weeklyRun[devReg.name];
+      const maxSoc = this._num(
+        hass.states[idByTkDomain["number:charging_cutoff_capacity"]] || byTk.charging_cutoff_capacity
+      );
       list.push({
         dev,
         name,
@@ -6165,6 +6178,12 @@ class MarstekVenusPanel extends HTMLElement {
         })(),
         stored: this._num(byTk[K.storedEnergy]),
         capacity: this._num(byTk[K.batteryTotalEnergy]),
+        // SOC where charging stops; a read-only battery has no Maximum SOC of ours.
+        dischargeTarget: this._num(
+          hass.states[idByTkDomain["number:discharging_cutoff_capacity"]] || byTk.discharging_cutoff_capacity
+        ),
+        chargeTarget: integrationStatus?.attributes?.tempo_charge_active ||
+          (inRun && !inRun.skipped_last_full) || maxSoc == null ? 100 : maxSoc,
         inverter,
         controlStatus: byTk[K.controlStatus] || null,
         temp: this._num(byTk[K.internalTemp]),
@@ -6369,6 +6388,7 @@ class MarstekVenusPanel extends HTMLElement {
       `<div class="socbar bat-pwr-track" style="height:6px;margin-top:8px"><span class="bat-pwr-bar"></span></div>` +
       `<div class="dim bat-pwr-avail">—</div>` +
       `<div class="dim bat-cap">— / — kWh</div>` +
+      `<div class="dim bat-eta"></div>` +
       // off-grid power, pinned to the right edge at the AC-power line; shown only
       // when the backup function switch is on (see _patchBatteryCard).
       `<div class="bat-offgrid" style="display:none">` +
@@ -6483,6 +6503,7 @@ class MarstekVenusPanel extends HTMLElement {
       pwrTrack: pw.querySelector(".bat-pwr-track"),
       pwrAvail: pw.querySelector(".bat-pwr-avail"),
       cap: pw.querySelector(".bat-cap"),
+      eta: pw.querySelector(".bat-eta"),
       acTitle: pw.querySelector(".bat-ac-title"),
       acVal: pw.querySelector(".bat-ac-val"),
       acUnit: pw.querySelector(".bat-ac-unit"),
@@ -6755,6 +6776,40 @@ class MarstekVenusPanel extends HTMLElement {
     }
   }
 
+  // Extrapolate the last two minutes only within one continuous direction.
+  _timeToFull(r, b) {
+    const sign = b.powerW > 30 ? 1 : b.powerW < -30 ? -1 : 0;
+    const target = sign > 0 ? b.chargeTarget : b.dischargeTarget;
+    if (r.etaSign !== sign || Date.now() - r.etaAt > 120000 ||
+        b.soc == null || target == null || !(b.capacity > 0)) {
+      r.etaAt = r.etaMs = r.etaWms = 0;
+    }
+    r.etaSign = sign;
+    if (!sign || b.soc == null || target == null || !(b.capacity > 0)) return "";
+    const value = this._timeLeft(r, sign * (target - b.soc) * b.capacity / 100, Math.abs(b.powerW));
+    if (!value) return "";
+    return target < 100
+      ? this._t("timeToSoc", { soc: Math.round(target), value })
+      : this._t("timeToFull", { value });
+  }
+
+  _timeLeft(r, kwh, watts) {
+    if (!(watts > 30)) return "";
+    // Solar charging swings every second: a ~2 min average and coarse steps keep the text calm.
+    // After a pause it starts over, or the first watts of a new charge would weigh as much as the pause.
+    const now = Date.now(), gap = now - r.etaAt, dt = gap < 60000 ? gap : 0;
+    const keep = gap < 60000 ? Math.exp(-dt / 120000) : 0;
+    r.etaAt = now;
+    r.etaMs = (r.etaMs || 0) * keep + dt;
+    r.etaWms = (r.etaWms || 0) * keep + watts * dt;
+    const min = (kwh * 60000 * r.etaMs) / r.etaWms;
+    if (!(min > 0 && min <= 24 * 60)) return "";
+    const step = min < 60 ? 5 : min < 240 ? 15 : 30;
+    const t = Math.max(5, Math.round(min / step) * step);
+    const h = Math.floor(t / 60), m = t % 60;
+    return [h && `${h} ${this._t("hourShort")}`, m && `${m} min`].filter(Boolean).join(" ");
+  }
+
   _patchBatteryCard(r, b) {
     r.name.textContent = b.name || this._t("battery");
 
@@ -6870,6 +6925,7 @@ class MarstekVenusPanel extends HTMLElement {
     const ftc = this._fmtPower(tcap);
     r.pwrAvail.textContent = this._t("availOf", { value: `${ftc.v} ${ftc.u}` });
     r.cap.textContent = `${this._nf(b.stored, 2)} / ${this._nf(b.capacity, 2)} kWh`;
+    r.eta.textContent = this._timeToFull(r, b);
 
     // off-grid power — only while the backup function switch is on
     if (b.backupOn && b.offgridW != null) {
@@ -8747,6 +8803,8 @@ class MarstekVenusPanel extends HTMLElement {
       .bat-pwr-track { width: 100%; }
       .bat-pwr-avail { font-size: 11px; margin-top: 4px; }
       .bat-cap { font-size: 12px; margin-top: 6px; }
+      /* always takes its line, so the card keeps its height when the text comes and goes */
+      .bat-eta { font-size: 12px; margin-top: 2px; line-height: 16px; min-height: 16px; }
       .bat-mppt-flows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
       .bat-flow { min-width: 0; padding: 9px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg-2); }
       .bat-flow-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }

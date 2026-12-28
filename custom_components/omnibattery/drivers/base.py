@@ -41,6 +41,8 @@ from typing import Optional
 # ``battery_power``. Drivers that cannot measure it simply omit the key and the
 # control layer keeps judging delivery from the cells alone.
 DELIVERED_AC_POWER_KEY = "ac_delivered_power"
+BATTERY_DC_POWER_KEY = "battery_dc_power"
+AC_PORT_POWER_KEY = "ac_port_power"
 
 
 @dataclass(frozen=True)
@@ -154,6 +156,8 @@ class DriverCapabilities:
     # direction quickly once running but still need a long standby-to-running
     # safety transition (Sessy takes up to 60 seconds for that transition).
     engage_grace_s: Optional[float] = None
+    # Independent AC and DC observations for the diagnostic profile only.
+    dc_power_measured: bool = False
 
     # Minimum reliable operating power (watts, per unit) below which the hardware
     # will not sustain a non-zero charge/discharge. Every Marstek model reports 0

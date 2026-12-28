@@ -1697,6 +1697,9 @@ class ManualModeSwitch(SwitchEntity):
                     coordinator.persist_battery_config("manual_force_mode", "None")
                 coordinator.commanded_charge_power = 0
                 coordinator.commanded_discharge_power = 0
+                # This stop bypasses _set_battery_power: without this, the next
+                # command in the same direction gets no engage grace.
+                self.controller._last_commanded_net_sign[coordinator] = None
                 await coordinator.apply_power(0, read_back=False)
                 await coordinator.async_request_refresh()
                 _LOGGER.info("Set %s to 0W (idle) for manual mode", coordinator.name)
@@ -1741,6 +1744,9 @@ class ManualModeSwitch(SwitchEntity):
             for coordinator in self.controller.coordinators:
                 if getattr(coordinator, CONF_BATTERY_MANUAL_MODE_ENABLED, False):
                     continue
+                signs = getattr(self.controller, "_last_commanded_net_sign", None)
+                if signs is not None:
+                    signs[coordinator] = None
                 coordinator.manual_force_mode = "None"
                 coordinator.persist_battery_config("manual_force_mode", "None")
 

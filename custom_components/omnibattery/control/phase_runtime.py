@@ -108,6 +108,9 @@ class PhaseRuntime:
         self.active_batteries = frozenset(
             c.battery_key for c in self.channels if c.enabled
         )
+        # Only normal PD consumes these, never safety or grid-charge owners.
+        self._pd_readings: dict[str, tuple[str, float]] = {}
+        self._starting: dict[str, float] = {}
         self._meter_faulted = set()
         self._stop_confirmed = set()
         self._last_stop_attempt = {}
@@ -517,6 +520,7 @@ class PhaseRuntime:
         if perf is not None:
             perf.command(accepted=ok, standby=True)
         if ok:
+            self._forget_phase_sample(phase)
             self.manager.acknowledge(phase, 0, now=now)
             self._idle_seen.pop(phase, None)
             self._idle_retried.discard(phase)
@@ -587,6 +591,78 @@ class PhaseRuntime:
             return True
         self._direction_transitions.pop(phase, None)
         return False
+
+    def _forget_phase_sample(self, phase):
+        self._pd_readings.pop(phase, None)
+        self._starting.pop(phase, None)
+
+    def _confirmed_increase(self, channel, battery, selected, previous, proposed, wall_now):
+        """A phase can still ramp on equal watts after a confirmed step.
+
+        A new meter timestamp alone can be a republished value. Require
+        independent AC evidence of the last order and a subsequent meter
+        report past settling. Never repeat a reduction on unchanged watts.
+        """
+        if not previous or proposed is None or (proposed - previous) * previous <= 0:
+            return False
+        attempt = self._grid_charge_attempts.get(channel.phase)
+        if not attempt or not attempt.accepted or attempt.requested_w != previous:
+            return False
+        key = DELIVERED_AC_POWER_KEY if DELIVERED_AC_POWER_KEY in battery.data else "ac_power"
+        ac_at = getattr(battery, "_key_update_times", {}).get(key)
+        meter = self.controller.hass.states.get(selected.entity_id)
+        meter_at = getattr(meter, "last_reported", None)
+        delay = max(self.GRID_FEEDBACK_SETTLE_S, self._direction_settle_s(battery))
+        try:
+            measured = float(battery.data[key]) * (1 if key == DELIVERED_AC_POWER_KEY else -1)
+            return (
+                isfinite(measured) and abs(measured - previous) <= 0.1 * abs(previous)
+                and attempt.at + timedelta(seconds=delay) <= ac_at <= meter_at <= wall_now
+            )
+        except (KeyError, TypeError, ValueError):
+            return False
+
+    def _limit_start(self, channel, battery, error, previous, proposed, now, wall_now):
+        """Do not stack a new increase on a slow, still silent inverter.
+
+        A changing meter can otherwise wind the order up while the relay
+        engages. Never take power away from an already running battery on
+        the strength of a late AC reading, nor use a neighbouring phase.
+        """
+        from ..const import DISCHARGE_ENGAGE_GRACE_S, ENGAGE_STARTED_W
+
+        phase = channel.phase
+        since = self._starting.get(phase)
+        if since is None or not previous:
+            return proposed
+        caps = getattr(battery, "capabilities", None)
+        grace = getattr(caps, "engage_grace_s", None) or DISCHARGE_ENGAGE_GRACE_S
+        if now - since >= grace:
+            self._starting.pop(phase, None)
+            return proposed
+        data = battery.data
+        key = DELIVERED_AC_POWER_KEY if DELIVERED_AC_POWER_KEY in data else "ac_power"
+        try:
+            measured = float(data[key]) * (1 if key == DELIVERED_AC_POWER_KEY else -1)
+        except (KeyError, TypeError, ValueError):
+            return proposed
+        times = getattr(battery, "_key_update_times", None)
+        if times is not None:
+            stamp = times.get(key)
+            attempt = self._grid_charge_attempts.get(phase)
+            if (stamp is None or attempt is None or stamp <= attempt.at
+                    or not 0 <= (wall_now - stamp).total_seconds() <= 15):
+                measured = 0.0
+        sign = 1 if previous > 0 else -1
+        if isfinite(measured) and sign * measured >= min(ENGAGE_STARTED_W, abs(previous) / 2):
+            self._starting.pop(phase, None)
+            return proposed
+        if proposed is None or sign * proposed <= abs(previous):
+            return proposed
+        # While AC trails, at most the uncompensated demand. A lost
+        # setpoint on the MIX AC+ is handled separately by the retry gate.
+        ceiling = max(abs(previous), -sign * error)
+        return sign * min(abs(proposed), ceiling) if ceiling > abs(previous) else None
 
     def _check_idle_setpoint(self, channel, battery, selected, prior, proposed, wall_now):
         """Bound normal PD after an accepted order with no AC or cell movement.
@@ -915,6 +991,8 @@ class PhaseRuntime:
                 self._predictive_soc_hold = PredictiveSocHold(ctl, self.channels)
             await self._predictive_soc_hold.async_refresh(wall_now)
         if not self.active_batteries or ctl.manual_mode_enabled or ctl.ev_charging_pause_enabled:
+            self._pd_readings.clear()
+            self._starting.clear()
             for phase in self._direction_transitions:
                 self._invalidate_direction_stop(phase)
             if any(self._configured_system_cap(direction) for direction in (True, False)):
@@ -954,6 +1032,7 @@ class PhaseRuntime:
                 or ctl._is_manual_slot_owned(battery)
             ):
                 self._invalidate_direction_stop(phase)
+                self._forget_phase_sample(phase)
                 self.safety_status[phase] = "battery_unavailable_or_other_owner"
                 continue
 
@@ -965,6 +1044,7 @@ class PhaseRuntime:
                 max_age_s=15,
             )
             if selected.reading.power_w is None:
+                self._forget_phase_sample(phase)
                 # Both sensors invalid: never plan or write a nonzero command.
                 # Force a standby command even if the planner *believes* the
                 # last command was zero; retry failures and reassert on a timer.
@@ -1169,6 +1249,7 @@ class PhaseRuntime:
                 else "predictive" if predictive_pending else None
             )
             if forced_charge_mode is not None:
+                self._forget_phase_sample(phase)
                 self._last_grid_charge_owner[phase] = forced_charge_mode
                 from .edf_tempo import phase_tempo_charge_request
                 from .grid_charge_limits import phase_grid_import_limit_w
@@ -1321,11 +1402,24 @@ class PhaseRuntime:
                 # grid charge while the reserve is being held.
                 prior.previous_error = selected.reading.power_w - channel.target_w
                 prior.pending_error = None
+            # #1083. Re-publishing unchanged watts is not another increment.
+            # A change, even during pacing or deadband, releases the old hold.
+            sample = (selected.entity_id, selected.reading.power_w)
+            if self._pd_readings.get(phase) != sample:
+                self._pd_readings.pop(phase, None)
             proposed = self.manager.plan(
                 phase, selected.reading,
                 max_charge_w=max_charge,
                 max_discharge_w=max_discharge,
                 now=now,
+            )
+            if phase in self._pd_readings and not self._confirmed_increase(
+                channel, battery, selected, prior.last_command_w, proposed, wall_now,
+            ):
+                proposed = None
+            proposed = self._limit_start(
+                channel, battery, sample[1] - channel.target_w,
+                prior.last_command_w, proposed, now, wall_now,
             )
             proposed, idle_status = self._check_idle_setpoint(
                 channel, battery, selected, prior, proposed, wall_now,
@@ -1353,6 +1447,7 @@ class PhaseRuntime:
                 possible_commands.append(attempt.requested_w)
             if any(command != 0 and command * proposed <= 0
                    for command in possible_commands):
+                self._forget_phase_sample(phase)
                 self._direction_transitions[phase] = _DirectionTransition()
                 self._invalidate_stop_ack(phase)
                 await self._wait_direction_transition(channel, battery, selected, now=now)
@@ -1366,6 +1461,10 @@ class PhaseRuntime:
             if perf is not None:
                 perf.command(accepted=ok)
             if ok:
+                if not prior.last_command_w and actual:
+                    self._starting[phase] = now
+                if actual:
+                    self._pd_readings[phase] = sample
                 self.manager.acknowledge(phase, actual, now=now)
                 self.safety_status[phase] = (
                     "idle_retry_command_accepted" if idle_status else "normal_command_accepted"

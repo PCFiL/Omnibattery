@@ -2524,7 +2524,7 @@ class PricingManager:
                 headroom_margin_kwh=float(
                     getattr(self._controller, "_predictive_safety_margin_kwh", 0.0)
                 ),
-                charge_power_w=self._planning_charge_capacity(),
+                charge_power_w=self._configured_charge_capacity(),
                 max_export_power_w=export_limit_w,
                 export_mode=export_mode,
                 solar_fraction_fn=solar_model,
@@ -3008,13 +3008,13 @@ class PricingManager:
 
     def _fleet_charge_power_kw(
         self, coordinators: Sequence[Any], room_kwh: Sequence[float],
-        energy_kwh: float, *, now: datetime | None = None, slots=(),
+        energy_kwh: float, *, now: datetime | None = None, slots=(), learned=True,
     ) -> float | None:
         """Available fleet rate, with a timed profile for a phase-local plan."""
         from .physical_limits import planning_charge_profile, phase_charge_shares
 
         rates, self._phase_charge_limits, self._planning_charge_segments = planning_charge_profile(
-            self._controller, coordinators, now=now, slots=slots,
+            self._controller, coordinators, now=now, slots=slots, learned=learned,
         )
         self._planning_charge_rates = dict(zip(coordinators, rates or ()))
         self._planning_phase_shares = None
@@ -5222,7 +5222,9 @@ class PricingManager:
         return min(contracted, float(limit)) if limit else contracted
 
     def _planning_charge_capacity(self) -> float:
-        """The fleet's configured charge power, for slots booked ahead.
+        """The fleet's configured charge power, for slots booked ahead; a
+        battery that held less over its recent grid charges counts with that
+        (#1021, ``ChargeDischargeController.planning_charge_power_w``).
 
         Not ``max_charge_capacity``: that is this cycle's limit, cut by the
         temperature derate and the top-of-charge taper of right now (a 2 x
@@ -5241,6 +5243,16 @@ class PricingManager:
                 or 0.0
             ),
         )
+
+    def _configured_charge_capacity(self) -> float:
+        """The fleet's configured charge power, without learned power (#1021)."""
+        value = getattr(self._controller, "configured_charge_capacity", None)
+        if value is None:
+            return self._planning_charge_capacity()
+        try:
+            return max(0.0, float(value))
+        except (TypeError, ValueError):
+            return self._planning_charge_capacity()
 
     def _weekly_charge_hours_needed(self, energy_kwh: float) -> float:
         """Hours to book for the weekly gap, with room to reach 100 % for sure.
@@ -5279,6 +5291,10 @@ class PricingManager:
                 )
             except (TypeError, ValueError):
                 continue
+            learner = getattr(self._controller, "_charge_power_learner", None)
+            if learner is not None:
+                from ..tracking.charge_power_learner import planning_power_w
+                power_w = min(power_w, planning_power_w(learner, coordinator))
             if gap_kwh <= 0.0 or power_w <= 0.0:
                 continue
             tail_kwh = min(gap_kwh, capacity_kwh * WEEKLY_CHARGE_TAIL_PCT / 100.0)
@@ -6004,8 +6020,12 @@ class PricingManager:
                 overnight_consumption_kwh = (
                     historical_rate * overnight_window_hours
                 )
+                # The average the correction compares with knows nothing of the
+                # announced extra: set it aside or it would be corrected away.
+                extra_kwh = getattr(profile_forecast, "extra_kwh", 0.0)
                 today_baseline_kwh = max(
-                    0.0, remaining_consumption_kwh - overnight_consumption_kwh
+                    0.0,
+                    remaining_consumption_kwh - extra_kwh - overnight_consumption_kwh,
                 )
                 (
                     today_remaining_kwh,
@@ -6017,7 +6037,7 @@ class PricingManager:
                     now_h,
                 )
                 remaining_consumption_kwh = (
-                    today_remaining_kwh + overnight_consumption_kwh
+                    today_remaining_kwh + overnight_consumption_kwh + extra_kwh
                 )
             else:
                 # Every other source takes its total straight from the forecast

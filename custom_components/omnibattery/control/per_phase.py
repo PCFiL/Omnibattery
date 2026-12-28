@@ -99,6 +99,10 @@ class PerPhasePlanner:
             -assignment.max_step_w,
             min(assignment.max_step_w, -assignment.kp * error - assignment.kd * derivative),
         )
+        # A derivative kick while import subsides must not add charge,
+        # nor an export falling away add discharge (#633).
+        if delta * error > 0:
+            delta = 0.0
         state.pending_error = error
         request = state.last_command_w + delta
         request = max(-max_discharge_w, min(max_charge_w, request))

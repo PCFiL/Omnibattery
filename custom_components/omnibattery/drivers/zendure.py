@@ -50,6 +50,7 @@ import aiohttp
 from .base import (
     BatteryDriver,
     DriverCapabilities,
+    BATTERY_DC_POWER_KEY,
     DELIVERED_AC_POWER_KEY,
     ReadGroup,
     SetpointResult,
@@ -242,6 +243,31 @@ def _mix_ac_feedback(props: dict) -> str:
     if not _number(limit) or limit < 0:
         return "unknown"
     return "reset" if limit == 0 else "held"
+
+
+def _pack_power_w(
+    packs: list[dict], pack_count: int | None, battery_power: float
+) -> float | None:
+    """Return the power at the cells, + charge / - discharge, or None if incomplete.
+
+    ``battery_power`` reads the same as the AC port (#556). The packs meter the
+    cells, but without a sign: it comes from each pack's own current, because
+    near full one pack can discharge into another, else from ``battery_power``.
+    """
+    if not packs or (pack_count is not None and pack_count != len(packs)):
+        return None
+    total = 0
+    for pack in packs:
+        power = pack.get("power")
+        if not _number(power) or not _number(pack.get("batcur", 0)):
+            return None
+        # int16, sent as signed or as its unsigned two's complement.
+        current = pack.get("batcur") or 0
+        sign = (current - 65536 if current > 32767 else current) or battery_power
+        if power and not sign:
+            return None
+        total += abs(power) if sign > 0 else -abs(power)
+    return total
 
 
 def _signed_power(charge, discharge) -> float | None:
@@ -503,6 +529,7 @@ class ZendureLocalDriver(BatteryDriver):
             has_daily_energy_counters=False,
             setpoint_confirm_reliable=False,  # HTTP report echoes the previous limit for ~2 s
             independent_power_planes=False,  # AC and cell power read identical (#556)
+            dc_power_measured=True,
             actuator_latency_s=3.0,      # HTTP write + ~2-3 s engage/echo latency
         )
 
@@ -672,7 +699,7 @@ class ZendureLocalDriver(BatteryDriver):
             snapshot = {
                 k: v for k, v in snapshot.items()
                 if k in keys
-                or k in ("max_charge_power", "battery_total_energy", DELIVERED_AC_POWER_KEY,
+                or k in ("max_charge_power", "battery_total_energy", DELIVERED_AC_POWER_KEY, BATTERY_DC_POWER_KEY,
                          "soc_status", "mix_ac_feedback")
                 or _PACK_KEY_RE.match(k)
             }
@@ -864,6 +891,10 @@ class ZendureLocalDriver(BatteryDriver):
         # Synthesise signed battery_power: +charge / −discharge.
         snapshot["battery_power"] = _signed_power(
             props.get("outputPackPower"), props.get("packInputPower")
+        )
+
+        snapshot[BATTERY_DC_POWER_KEY] = _pack_power_w(
+            packs, props.get("packNum"), snapshot["battery_power"] or 0
         )
 
         # battery_power is cell-side: on a unit with PV on its own DC bus it reads

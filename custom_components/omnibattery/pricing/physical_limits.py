@@ -194,7 +194,7 @@ def _window_parts(now, slots):
     return pieces
 
 
-def planning_charge_profile(controller, coordinators, *, now=None, slots=()):
+def planning_charge_profile(controller, coordinators, *, now=None, slots=(), learned=True):
     """Return per-battery charge watts and transparent phase-limit diagnostics.
 
     Hourly learned residual demand (already net of phase PV) is preferred. For
@@ -231,6 +231,10 @@ def planning_charge_profile(controller, coordinators, *, now=None, slots=()):
         if watts is None:
             return None, {}, []
         watts = max(0.0, watts)
+        learner = getattr(controller, "_charge_power_learner", None)
+        if learned and learner is not None:
+            from ..tracking.charge_power_learner import planning_power_w
+            watts = min(watts, planning_power_w(learner, battery))
         name = getattr(battery, "name", None)
         channel = channels.get(name)
         if channel is not None:

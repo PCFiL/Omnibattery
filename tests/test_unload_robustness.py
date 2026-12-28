@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call, AsyncMock
 
 import pytest
 
@@ -101,7 +101,9 @@ async def test_failed_disconnect_or_save_does_not_skip_other_persistence(
     assert saved == [name for name in expected if name != f"save-{failed_save}"]
     assert entry.entry_id not in hass.data[DOMAIN]
     unregister.assert_called_once_with(hass)
-    hass.services.async_remove.assert_called_once()
+    assert hass.services.async_remove.call_args_list == [
+        call(DOMAIN, "set_extra_consumption"), call(DOMAIN, "exclude_consumption_days")
+    ]
 
 
 async def test_failed_platform_unload_keeps_entry_panel_and_services(monkeypatch):
@@ -113,3 +115,40 @@ async def test_failed_platform_unload_keeps_entry_panel_and_services(monkeypatch
     assert saved == ["save-hourly", "save-tracker", "save-phase", "save-timeline"]
     unregister.assert_not_called()
     hass.services.async_remove.assert_not_called()
+
+
+@pytest.mark.parametrize("link_open,confirmed", [(True, True), (False, True), (True, False)])
+async def test_offline_last_read_attempts_one_final_stop(monkeypatch, caplog, link_open, confirmed):
+    hass, entry, *_ = _unload_case(monkeypatch)
+    battery = hass.data[DOMAIN][entry.entry_id]["coordinators"][1]
+    battery.data = {"battery_power": -1200}
+    battery.driver = SimpleNamespace(connected=link_open, connect=AsyncMock(return_value=True))
+    battery.standby = AsyncMock(return_value=confirmed)
+    assert await integration.async_unload_entry(hass, entry)
+    assert battery.driver.connect.await_count == int(not link_open)
+    battery.standby.assert_awaited_once()
+    assert ("did not confirm the final stop" in caplog.text) is (not confirmed)
+
+
+@pytest.mark.parametrize("offgrid", [None, 450])
+async def test_offline_backup_never_touched(monkeypatch, offgrid):
+    hass, entry, *_ = _unload_case(monkeypatch)
+    battery = hass.data[DOMAIN][entry.entry_id]["coordinators"][1]
+    battery.data = {"backup_function": 0, "ac_offgrid_power": offgrid}
+    battery.backup_offgrid_threshold = 50
+    battery.driver = SimpleNamespace(connected=False, connect=AsyncMock())
+    battery.standby = AsyncMock()
+    assert await integration.async_unload_entry(hass, entry)
+    battery.driver.connect.assert_not_awaited()
+    battery.standby.assert_not_awaited()
+
+
+async def test_final_stop_timeout_is_bounded(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(integration, "_UNREACHABLE_STOP_TIMEOUT_S", 0.01)
+    battery = SimpleNamespace(
+        driver=SimpleNamespace(connected=True),
+        standby=asyncio.Event().wait,
+    )
+    assert not await integration._async_stop_unreachable(battery)

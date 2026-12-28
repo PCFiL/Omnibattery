@@ -28,6 +28,26 @@ from .solar_forecast import read_solar_forecast_kwh
 _LOGGER = logging.getLogger(__name__)
 
 
+def _learned_charge_power(controller) -> dict | None:
+    """Per battery: the charge power grid-charge slots are booked with, the
+    learned power (None until enough runs) and the number of runs (#1021)."""
+    learner = getattr(controller, "_charge_power_learner", None)
+    summary = getattr(learner, "summary", None)
+    if not callable(summary):
+        return None
+    try:
+        return {
+            name: {
+                "planning_w": item["planning_w"],
+                "learned_w": item["learned_w"],
+                "runs": len(item["runs"]),
+            }
+            for name, item in summary(getattr(controller, "coordinators", ())).items()
+        }
+    except Exception:  # noqa: BLE001 - an attribute must never break the entity
+        return None
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -598,7 +618,7 @@ class PredictiveChargingStatusSensor(BinarySensorEntity):
     # restore fallback are unaffected — neither reads from recorder history).
     _unrecorded_attributes = frozenset({
         # heavy nested structures
-        "active_slot_per_battery", "manual_slot_owned",
+        "active_slot_per_battery", "manual_slot_owned", "learned_charge_power",
         "daily_consumption_history",
         "predictive_target_soc_pct", "selected_hours",
         "phase_predictive_soc_hold", "phase_predictive_reserve_recharge",
@@ -841,6 +861,7 @@ class PredictiveChargingStatusSensor(BinarySensorEntity):
                     if isinstance(decision.get("time_slot_evaluated_at"), datetime)
                     else None
                 ),
+                "learned_charge_power": _learned_charge_power(self.controller),
                 "solar_timeline_source": _chronological_value(
                     "solar_timeline_source"
                 ),

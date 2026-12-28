@@ -1133,6 +1133,7 @@ class IntegrationStatusSensor(SensorEntity):
             ],
             "grid_charging_active": bool(c.grid_charging_active or reserve_requests),
             "forecast_grid_charging_active": bool(c.grid_charging_active),
+            "tempo_charge_active": bool(getattr(c, "_tempo_charge_active", False)),
             "predictive_reserve_recharge_requested": bool(reserve_requests),
             "phase_predictive_reserve_recharge": reserve_requests,
             "price_based_discharge_blocked": c._price_based_discharge_blocked,
@@ -2542,6 +2543,10 @@ class ConsumptionProfileSensor(SensorEntity):
             "hourly_profile_kwh": hourly,
             "interval_profile_kwh": intervals,
             "expected_remaining_kwh": round(forecast.energy_kwh, 6),
+            "extra_consumption": [
+                {"start": start.isoformat(), "end": end.isoformat(), "energy_kwh": energy_kwh}
+                for start, end, energy_kwh in tracker.pending_extra_consumption().values()
+            ],
             "source": forecast.source,
             "mature": forecast.mature,
             "coverage_ratio": round(forecast.coverage_ratio, 6),
